@@ -267,7 +267,7 @@ Completed:
 - CLI score demo
 - Build, typecheck, audit, and browser smoke test
 
-### Wave 2, May 18 to May 29
+### Wave 2, 
 
 Goal: turn the proof of concept into a live product.
 
@@ -281,7 +281,7 @@ Planned:
 - Deployed Next.js dashboard
 - Public demo link
 
-### Wave 3, June 4 to June 15
+### Wave 3,  
 
 Goal: make LiqSentry production-grade infrastructure.
 
