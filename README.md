@@ -52,6 +52,68 @@ Built in this repo:
 
 SoDEX orderbook responses include block metadata such as `blockHeight`, `blockTime`, bid levels, and ask levels. The Wave 1 app reads those live gateway responses, so the demo is using real SoDEX orderbook data rather than static fixtures.
 
+## Final Wave 1 Verification
+
+Latest local verification was completed on May 12, 2026.
+
+Passing checks:
+
+- `GET /api/health` returns `ok: true`
+- `GET /api/scores` returns all three watched assets
+- SoDEX source is `live` for BTC, ETH, and SOL
+- SoSoValue source is `live` for BTC, ETH, and SOL
+- `npm run score:once` reads the saved `.env` file correctly
+- `npm run typecheck` passes
+- `npm run build` passes
+- `npm audit --audit-level=moderate` reports `0 vulnerabilities`
+- Browser smoke test passes with no console errors
+
+Recent live score example:
+
+| Asset | Current state | Data sources |
+| ----- | ------------- | ------------ |
+| BTC | Alert / Watch depending on current SoDEX depth | SoDEX live + SoSoValue live |
+| ETH | Safe in recent checks | SoDEX live + SoSoValue live |
+| SOL | Watch in recent checks | SoDEX live + SoSoValue live |
+
+Live values can change every refresh because they come from the SoDEX testnet orderbook and SoSoValue market endpoints.
+
+## Demo Flow
+
+Use this flow for the Wave 1 demo:
+
+1. Start the app.
+
+```bash
+npm run dev -- -H 127.0.0.1 -p 3100
+```
+
+2. Open the dashboard.
+
+```text
+http://127.0.0.1:3100
+```
+
+3. Show the three score cards for BTC, ETH, and SOL.
+4. Click an asset and show:
+   - Liquidity Gap Score
+   - signal weights
+   - SoDEX orderbook depth
+   - score history preview
+   - alert log
+   - SoSoValue news context
+5. Open the API endpoint.
+
+```text
+http://127.0.0.1:3100/api/scores
+```
+
+6. Run the CLI proof.
+
+```bash
+npm run score:once
+```
+
 ## Data Flow
 
 1. The app requests SoDEX orderbook and recent trade data for:
@@ -91,6 +153,21 @@ Signals:
 - SoSoValue OpenAPI
 
 Current Wave 1 storage is in memory. Wave 2 will move latest scores to Redis and durable history to PostgreSQL.
+
+## Project Structure
+
+```text
+src/app/page.tsx                 Dashboard page
+src/app/api/health/route.ts      Health endpoint
+src/app/api/scores/route.ts      Score endpoint
+src/components/                  Dashboard UI components
+src/lib/sodex.ts                 SoDEX REST client
+src/lib/sosovalue.ts             SoSoValue OpenAPI client
+src/lib/score.ts                 Liquidity Gap Score engine
+src/lib/history.ts               Wave 1 in-memory score history
+scripts/score-once.ts            CLI score demo
+scripts/score_formula.py         Reference Python formula
+```
 
 ## Environment
 
