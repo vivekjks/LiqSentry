@@ -3,14 +3,19 @@
 import {
   Activity,
   Bell,
+  Clipboard,
   Database,
+  ExternalLink,
+  Gauge,
+  LineChart,
   RefreshCw,
   RadioTower,
+  Server,
   ShieldCheck,
   TrendingDown,
   Wifi
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DepthChart } from "@/components/depth-chart";
 import { HistoryLine } from "@/components/history-line";
@@ -20,55 +25,88 @@ import type { AssetScore, DashboardSnapshot } from "@/lib/types";
 
 type DashboardProps = {
   initialSnapshot: DashboardSnapshot;
+  initialView?: ViewMode;
 };
 
-export function Dashboard({ initialSnapshot }: DashboardProps) {
+type ViewMode = "overview" | "execution" | "context";
+
+const VIEWS: Array<{ id: ViewMode; href: string; label: string; icon: React.ReactNode }> = [
+  { id: "overview", href: "/", label: "Overview", icon: <LineChart aria-hidden size={16} /> },
+  { id: "execution", href: "/execution", label: "Execution", icon: <Gauge aria-hidden size={16} /> },
+  { id: "context", href: "/context", label: "Context", icon: <Server aria-hidden size={16} /> }
+];
+
+const PAGE_COPY: Record<ViewMode, { eyebrow: string; title: string; description: string }> = {
+  overview: {
+    eyebrow: "Live liquidity desk",
+    title: "Liquidity risk, scored and monitored.",
+    description:
+      "A real-time read of SoDEX book depth, spread pressure, market flow, and score history for the assets on watch."
+  },
+  execution: {
+    eyebrow: "Execution validation",
+    title: "Know whether the book can fill your size.",
+    description:
+      "Buy and sell slippage checks turn the Liquidity Gap Score into a practical fill-quality guardrail."
+  },
+  context: {
+    eyebrow: "Market context",
+    title: "Signals, index baskets, and alerts in one trail.",
+    description:
+      "SoSoValue news, SSI constituent context, and persisted warnings show why the score is moving."
+  }
+};
+
+export function Dashboard({ initialSnapshot, initialView = "overview" }: DashboardProps) {
   const [snapshot, setSnapshot] = useState(initialSnapshot);
   const [selectedSymbol, setSelectedSymbol] = useState(initialSnapshot.assets[0]?.symbol ?? "BTC");
   const [loading, setLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const copyResetTimer = useRef<number | undefined>(undefined);
   const selectedAsset =
     snapshot.assets.find((asset) => asset.symbol === selectedSymbol) ?? snapshot.assets[0];
-  const secondsToRefresh = Math.round(snapshot.pollIntervalMs / 1_000);
+  const apiPath = selectedAsset ? `/api/score/${selectedAsset.symbol}` : "/api/scores";
+  const pageCopy = PAGE_COPY[initialView];
+
+  const refresh = useCallback(async (force = false) => {
+    setLoading(true);
+    setError(null);
+
+    try {
+      const response = await fetch(`/api/scores${force ? "?refresh=1" : ""}`, {
+        cache: "no-store"
+      });
+
+      if (!response.ok) {
+        throw new Error(`Score endpoint returned ${response.status}`);
+      }
+
+      const nextSnapshot = (await response.json()) as DashboardSnapshot;
+      setSnapshot(nextSnapshot);
+    } catch (refreshError) {
+      setError(refreshError instanceof Error ? refreshError.message : "Unable to refresh scores");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let disposed = false;
+    const interval = window.setInterval(() => {
+      void refresh(false);
+    }, snapshot.pollIntervalMs);
 
-    async function refresh() {
-      setLoading(true);
-      setError(null);
+    return () => window.clearInterval(interval);
+  }, [refresh, snapshot.pollIntervalMs]);
 
-      try {
-        const response = await fetch("/api/scores", { cache: "no-store" });
-
-        if (!response.ok) {
-          throw new Error(`Score endpoint returned ${response.status}`);
-        }
-
-        const nextSnapshot = (await response.json()) as DashboardSnapshot;
-
-        if (!disposed) {
-          setSnapshot(nextSnapshot);
-        }
-      } catch (refreshError) {
-        if (!disposed) {
-          setError(
-            refreshError instanceof Error ? refreshError.message : "Unable to refresh scores"
-          );
-        }
-      } finally {
-        if (!disposed) {
-          setLoading(false);
-        }
+  useEffect(
+    () => () => {
+      if (copyResetTimer.current !== undefined) {
+        window.clearTimeout(copyResetTimer.current);
       }
-    }
-
-    const interval = window.setInterval(refresh, snapshot.pollIntervalMs);
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [snapshot.pollIntervalMs]);
+    },
+    []
+  );
 
   const safest = useMemo(
     () => [...snapshot.assets].sort((a, b) => b.score - a.score)[0],
@@ -78,6 +116,21 @@ export function Dashboard({ initialSnapshot }: DashboardProps) {
     () => [...snapshot.assets].sort((a, b) => a.score - b.score)[0],
     [snapshot.assets]
   );
+
+  async function copyApiPath() {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}${apiPath}`);
+      setCopied(true);
+
+      if (copyResetTimer.current !== undefined) {
+        window.clearTimeout(copyResetTimer.current);
+      }
+
+      copyResetTimer.current = window.setTimeout(() => setCopied(false), 1_500);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   if (!selectedAsset) {
     return <main className="app-shell">No assets configured.</main>;
@@ -91,26 +144,38 @@ export function Dashboard({ initialSnapshot }: DashboardProps) {
             <ShieldCheck aria-hidden size={20} />
             <span>LiqSentry</span>
           </div>
-          <div className="source-strip">
-            <span>
-              <RadioTower aria-hidden size={14} />
-              SoDEX {snapshot.environment}
-            </span>
-            <span>
-              <Database aria-hidden size={14} />
-              SoSoValue {snapshot.sosoEnabled ? "live" : "env needed"}
-            </span>
+          <div className="top-actions">
+            <div className="source-strip">
+              <span>
+                <RadioTower aria-hidden size={14} />
+                SoDEX {snapshot.environment}
+              </span>
+              <span>
+                <Database aria-hidden size={14} />
+                SoSoValue {snapshot.sosoEnabled ? selectedAsset.source.soso : "env needed"}
+              </span>
+              <span>
+                <Server aria-hidden size={14} />
+                SSI {selectedAsset.source.ssi}
+              </span>
+            </div>
+            <button
+              className="icon-button"
+              disabled={loading}
+              onClick={() => void refresh(false)}
+              type="button"
+            >
+              <RefreshCw aria-hidden className={loading ? "spin" : ""} size={16} />
+              Sync
+            </button>
           </div>
         </nav>
 
         <div className="hero-grid">
           <div className="hero-copy">
-            <span className="eyebrow">On-chain liquidity sentry</span>
-            <h1>Real-time liquidity health before the spread bites.</h1>
-            <p>
-              LiqSentry combines SoDEX orderbook depth with SoSoValue flow and news
-              signals into one Liquidity Gap Score every 30 seconds.
-            </p>
+            <span className="eyebrow">{pageCopy.eyebrow}</span>
+            <h1>{pageCopy.title}</h1>
+            <p>{pageCopy.description}</p>
           </div>
 
           <div className="score-preview" data-testid="score-preview">
@@ -139,18 +204,46 @@ export function Dashboard({ initialSnapshot }: DashboardProps) {
         />
         <Metric
           icon={<Wifi aria-hidden size={18} />}
-          label="Refresh"
-          value={`${secondsToRefresh}s`}
+          label="Cache"
+          value={`${snapshot.storage.latestSnapshot} ${formatDuration(snapshot.storage.cacheAgeMs)}`}
         />
         <Metric
           icon={<Bell aria-hidden size={18} />}
-          label="Alerts"
+          label="Alert log"
           value={String(snapshot.alerts.length)}
         />
       </section>
 
+      <section className="control-band" aria-label="Asset controls">
+        <div className="segmented-control" aria-label="Dashboard view">
+          {VIEWS.map((view) => (
+            <a
+              aria-current={initialView === view.id ? "page" : undefined}
+              className={initialView === view.id ? "active" : ""}
+              href={view.href}
+              key={view.id}
+            >
+              {view.icon}
+              {view.label}
+            </a>
+          ))}
+        </div>
+        <div className="api-actions">
+          <button className="text-button" onClick={() => void copyApiPath()} type="button">
+            <Clipboard aria-hidden size={16} />
+            {copied ? "Copied" : "Copy API"}
+          </button>
+          <a className="text-button" href={apiPath} rel="noreferrer" target="_blank">
+            <ExternalLink aria-hidden size={16} />
+            Open API
+          </a>
+        </div>
+      </section>
+
+      {error ? <p className="global-error">{error}</p> : null}
+
       <section className="workspace-grid">
-        <div className="asset-panel">
+        <div className="asset-panel score-panel">
           <div className="panel-heading">
             <div>
               <span className="eyebrow">{selectedAsset.sodexSymbol}</span>
@@ -161,81 +254,228 @@ export function Dashboard({ initialSnapshot }: DashboardProps) {
 
           <div className="main-score">
             <span>{selectedAsset.score}</span>
-            <div className="health-meter" aria-label={`${selectedAsset.score} score`}>
-              <i style={{ width: `${selectedAsset.score}%` }} />
+            <div className="score-meta">
+              <div
+                aria-label={`${selectedAsset.score} score`}
+                aria-valuemax={100}
+                aria-valuemin={0}
+                aria-valuenow={selectedAsset.score}
+                className="health-meter"
+                role="progressbar"
+              >
+                <i style={{ width: `${selectedAsset.score}%` }} />
+              </div>
+              <p>
+                Previous {selectedAsset.previousScore} · updated {formatTime(snapshot.asOf)} ·
+                model {snapshot.model.version}
+              </p>
             </div>
           </div>
 
           <SignalGrid asset={selectedAsset} />
         </div>
 
-        <div className="asset-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SoDEX orderbook</span>
-              <h2>Depth profile</h2>
-            </div>
-            <span className="block-tag">Block {selectedAsset.blockHeight ?? "--"}</span>
-          </div>
-          <DepthChart asset={selectedAsset} />
-        </div>
+        {initialView === "overview" ? (
+          <OverviewView asset={selectedAsset} snapshot={snapshot} />
+        ) : null}
 
-        <div className="asset-panel wide-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">Score replay</span>
-              <h2>24 hour pressure line</h2>
-            </div>
-            <span className="block-tag">Last {formatTime(snapshot.asOf)}</span>
-          </div>
-          <HistoryLine points={selectedAsset.history} />
-        </div>
+        {initialView === "execution" ? (
+          <ExecutionView asset={selectedAsset} snapshot={snapshot} />
+        ) : null}
 
-        <div className="asset-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">Alert log</span>
-              <h2>Current warnings</h2>
-            </div>
-            <RefreshCw aria-hidden className={loading ? "spin" : ""} size={18} />
-          </div>
-          {error ? <p className="error-text">{error}</p> : null}
-          <div className="alert-list">
-            {snapshot.alerts.length ? (
-              snapshot.alerts.map((alert) => (
-                <div className={`alert-row ${alert.severity.toLowerCase()}`} key={alert.id}>
-                  <strong>{alert.asset}</strong>
-                  <span>{alert.message}</span>
-                </div>
-              ))
-            ) : (
-              <div className="quiet-state">No active liquidity alerts.</div>
-            )}
-          </div>
-        </div>
-
-        <div className="asset-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SoSoValue feed</span>
-              <h2>Recent context</h2>
-            </div>
-            <span className={`source-dot ${selectedAsset.source.soso}`} />
-          </div>
-          <div className="news-list">
-            {selectedAsset.news.length ? (
-              selectedAsset.news.slice(0, 4).map((item) => (
-                <a href={item.url} key={`${item.title}-${item.releasedAt}`} target="_blank">
-                  {item.title}
-                </a>
-              ))
-            ) : (
-              <div className="quiet-state">Set SOSOVALUE_API_KEY for live news context.</div>
-            )}
-          </div>
-        </div>
+        {initialView === "context" ? (
+          <ContextView asset={selectedAsset} snapshot={snapshot} />
+        ) : null}
       </section>
     </main>
+  );
+}
+
+function OverviewView({
+  asset,
+  snapshot
+}: {
+  asset: AssetScore;
+  snapshot: DashboardSnapshot;
+}) {
+  return (
+    <>
+      <div className="asset-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">SoDEX orderbook</span>
+            <h2>Depth profile</h2>
+          </div>
+          <span className="block-tag">Block {asset.blockHeight ?? "--"}</span>
+        </div>
+        <DepthChart asset={asset} />
+      </div>
+
+      <div className="asset-panel wide-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">Durable history</span>
+            <h2>Score pressure line</h2>
+          </div>
+          <span className="block-tag">{asset.history.length} points</span>
+        </div>
+        <HistoryLine points={asset.history} />
+        <p className="panel-note">
+          Stored in {snapshot.storage.history}; no synthetic points are drawn.
+        </p>
+      </div>
+    </>
+  );
+}
+
+function ExecutionView({
+  asset,
+  snapshot
+}: {
+  asset: AssetScore;
+  snapshot: DashboardSnapshot;
+}) {
+  return (
+    <>
+      <div className="asset-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">Fill quality</span>
+            <h2>{formatUsd(asset.execution.notionalUsd)} execution test</h2>
+          </div>
+          <RiskPill risk={asset.execution.risk} />
+        </div>
+
+        <div className="execution-grid">
+          <ExecutionMetric label="Buy slippage" value={`${asset.execution.buySlippageBps} bps`} />
+          <ExecutionMetric label="Sell slippage" value={`${asset.execution.sellSlippageBps} bps`} />
+          <ExecutionMetric label="Buy fill" value={`${asset.execution.buyFillPct}%`} />
+          <ExecutionMetric label="Sell fill" value={`${asset.execution.sellFillPct}%`} />
+        </div>
+        <p className="panel-note">{asset.execution.detail}</p>
+      </div>
+
+      <div className="asset-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">Published model</span>
+            <h2>Thresholds and weights</h2>
+          </div>
+          <span className="block-tag">{snapshot.model.version}</span>
+        </div>
+
+        <div className="threshold-list">
+          {snapshot.model.thresholds.map((threshold) => (
+            <div key={threshold.status}>
+              <StatusPill status={threshold.status} />
+              <strong>
+                {threshold.minScore}-{threshold.maxScore}
+              </strong>
+              <span>{threshold.meaning}</span>
+            </div>
+          ))}
+        </div>
+        <div className="model-facts">
+          <span>Depth band {snapshot.model.depthBandBps} bps</span>
+          <span>Spread danger {snapshot.model.spreadDangerBps} bps</span>
+          <span>Warn {snapshot.model.slippageWarnBps} bps</span>
+          <span>Alert {snapshot.model.slippageAlertBps} bps</span>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ContextView({
+  asset,
+  snapshot
+}: {
+  asset: AssetScore;
+  snapshot: DashboardSnapshot;
+}) {
+  return (
+    <>
+      <div className="asset-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">SoSoValue Indexes</span>
+            <h2>SSI basket context</h2>
+          </div>
+          <span className={`source-dot ${asset.source.ssi}`} />
+        </div>
+        {asset.indexContext ? (
+          <div className="index-context">
+            <strong>{asset.indexContext.label}</strong>
+            <div>
+              <span>Price {asset.indexContext.price.toFixed(3)}</span>
+              <span>24h {formatPercent(asset.indexContext.changePct24h)}</span>
+              <span>7d {formatPercent(asset.indexContext.roi7d)}</span>
+              {asset.indexContext.constituentWeight !== undefined ? (
+                <span>Weight {formatPercent(asset.indexContext.constituentWeight)}</span>
+              ) : null}
+            </div>
+            <p>{asset.indexContext.detail}</p>
+          </div>
+        ) : (
+          <div className="quiet-state">SSI context is neutral until index data matches.</div>
+        )}
+      </div>
+
+      <div className="asset-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">SoSoValue feed</span>
+            <h2>Recent context</h2>
+          </div>
+          <span className={`source-dot ${asset.source.soso}`} />
+        </div>
+        <div className="news-list">
+          {asset.news.length ? (
+            asset.news.slice(0, 4).map((item) => (
+              item.url ? (
+                <a
+                  href={item.url}
+                  key={`${item.title}-${item.releasedAt}`}
+                  rel="noreferrer"
+                  target="_blank"
+                >
+                  {item.title}
+                </a>
+              ) : (
+                <span className="news-item" key={`${item.title}-${item.releasedAt}`}>
+                  {item.title}
+                </span>
+              )
+            ))
+          ) : (
+            <div className="quiet-state">Set SOSOVALUE_API_KEY for live news context.</div>
+          )}
+        </div>
+      </div>
+
+      <div className="asset-panel wide-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">Alert history</span>
+            <h2>Recent warnings</h2>
+          </div>
+          <span className="block-tag">{snapshot.storage.alerts}</span>
+        </div>
+        <div className="alert-list">
+          {snapshot.alerts.length ? (
+            snapshot.alerts.map((alert) => (
+              <div className={`alert-row ${alert.severity.toLowerCase()}`} key={alert.id}>
+                <strong>{alert.asset}</strong>
+                <span>{alert.message}</span>
+                <small>{formatTime(alert.createdAt)}</small>
+              </div>
+            ))
+          ) : (
+            <div className="quiet-state">No liquidity alerts have been recorded yet.</div>
+          )}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -250,6 +490,7 @@ function AssetScoreButton({
 }) {
   return (
     <button
+      aria-pressed={isSelected}
       className={`asset-score ${isSelected ? "selected" : ""}`}
       onClick={onSelect}
       style={{ "--asset-color": asset.accent } as React.CSSProperties}
@@ -280,10 +521,47 @@ function Metric({
   );
 }
 
+function ExecutionMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function RiskPill({ risk }: { risk: AssetScore["execution"]["risk"] }) {
+  return <span className={`risk-pill risk-${risk.toLowerCase()}`}>{risk}</span>;
+}
+
 function formatTime(value: string) {
   return new Intl.DateTimeFormat("en", {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit"
   }).format(new Date(value));
+}
+
+function formatDuration(ms: number) {
+  if (ms < 1_000) {
+    return "now";
+  }
+
+  return `${Math.round(ms / 1_000)}s`;
+}
+
+function formatUsd(value: number) {
+  if (value >= 1_000_000) {
+    return `$${(value / 1_000_000).toFixed(1)}M`;
+  }
+
+  if (value >= 1_000) {
+    return `$${(value / 1_000).toFixed(0)}K`;
+  }
+
+  return `$${value.toFixed(0)}`;
+}
+
+function formatPercent(value: number) {
+  return `${(value * 100).toFixed(2)}%`;
 }

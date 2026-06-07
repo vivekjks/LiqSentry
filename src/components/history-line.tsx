@@ -8,7 +8,16 @@ export function HistoryLine({ points }: HistoryLineProps) {
   const width = 640;
   const height = 180;
   const padding = 12;
-  const safePoints = points.length > 1 ? points : seedPoints(points[0]?.score ?? 50);
+  const safePoints = points;
+
+  if (safePoints.length < 2) {
+    return (
+      <div className="history-empty">
+        Waiting for the next poll to draw a real score history.
+      </div>
+    );
+  }
+
   const maxIndex = Math.max(1, safePoints.length - 1);
   const path = safePoints
     .map((point, index) => {
@@ -30,8 +39,8 @@ export function HistoryLine({ points }: HistoryLineProps) {
     >
       <defs>
         <linearGradient id="score-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#10b981" stopOpacity="0.28" />
-          <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
+          <stop offset="0%" stopColor="var(--color-green)" stopOpacity="0.28" />
+          <stop offset="100%" stopColor="var(--color-green)" stopOpacity="0" />
         </linearGradient>
       </defs>
       <line x1="0" x2={width} y1="72" y2="72" className="history-guide safe" />
@@ -40,11 +49,4 @@ export function HistoryLine({ points }: HistoryLineProps) {
       <path d={path} className="history-path" />
     </svg>
   );
-}
-
-function seedPoints(score: number): ScorePoint[] {
-  return Array.from({ length: 8 }, (_, index) => ({
-    at: new Date(Date.now() - (8 - index) * 30 * 60_000).toISOString(),
-    score
-  }));
 }

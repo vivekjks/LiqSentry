@@ -8,16 +8,22 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "score:once": "tsx scripts/score-once.ts"
+    "score:once": "tsx scripts/score-once.ts",
+    "poll:worker": "tsx scripts/poll-worker.ts",
+    "poll:once": "tsx scripts/poll-worker.ts --once",
+    "validate:score": "tsx scripts/validate-score-model.ts"
   },
   "dependencies": {
+    "ioredis": "^5.11.1",
     "lucide-react": "^0.468.0",
     "next": "^16.2.6",
+    "pg": "^8.21.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "@types/pg": "^8.20.0",
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "tsx": "^4.19.2",

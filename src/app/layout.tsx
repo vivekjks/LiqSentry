@@ -5,7 +5,7 @@ import "@/app/globals.css";
 export const metadata: Metadata = {
   title: "LiqSentry",
   description:
-    "Real-time liquidity health monitor for SoDEX on-chain assets powered by SoSoValue."
+    "Production liquidity health monitor for SoDEX orderbooks, SoSoValue signals, and SSI index context."
 };
 
 export default function RootLayout({

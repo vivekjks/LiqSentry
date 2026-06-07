@@ -1,4 +1,4 @@
-"""Wave 1 reference formula for LiqSentry's Liquidity Gap Score."""
+"""Wave 2 reference formula for LiqSentry's Liquidity Gap Score."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ class Signals:
     bid_depth_usd: float
     ask_depth_usd: float
     spread_bps: float
-    net_flow_usd: float
+    change_pct_24h: float
+    turnover_24h: float
     news_sentiment: float
 
 
@@ -29,21 +30,37 @@ def spread_score(spread_bps: float) -> float:
     return clamp(100 - (spread_bps / 180) * 100)
 
 
-def flow_score(net_flow_usd: float) -> float:
-    scale = 1_000_000
-    return clamp(50 + (net_flow_usd / scale) * 20)
+def normalize_percent(value: float) -> float:
+    return value * 100 if abs(value) <= 1 else value
+
+
+def flow_score(change_pct_24h: float, turnover_24h: float) -> float:
+    import math
+
+    change_pct = normalize_percent(change_pct_24h)
+    volume_confidence = min(1, max(0.2, math.log10(turnover_24h + 1) / 10))
+    return clamp(50 + change_pct * 4 * volume_confidence)
 
 
 def liquidity_gap_score(signals: Signals) -> int:
     score = (
         depth_score(signals.bid_depth_usd, signals.ask_depth_usd) * 0.35
         + spread_score(signals.spread_bps) * 0.25
-        + flow_score(signals.net_flow_usd) * 0.25
+        + flow_score(signals.change_pct_24h, signals.turnover_24h) * 0.25
         + clamp(signals.news_sentiment) * 0.15
     )
     return round(score)
 
 
+def status(score: int) -> str:
+    if score < 20:
+        return "Alert"
+    if score < 40:
+        return "Watch"
+    return "Safe"
+
+
 if __name__ == "__main__":
-    sample = Signals(185_000, 172_000, 12, 240_000, 62)
-    print(liquidity_gap_score(sample))
+    sample = Signals(185_000, 172_000, 12, 0.8, 30_000_000, 62)
+    sample_score = liquidity_gap_score(sample)
+    print({"score": sample_score, "status": status(sample_score)})

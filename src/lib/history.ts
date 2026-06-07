@@ -1,10 +1,11 @@
-import type { ScorePoint } from "@/lib/types";
+import { ALERT_HISTORY_LIMIT, SCORE_HISTORY_LIMIT } from "@/lib/config";
+import type { AlertItem, ScorePoint } from "@/lib/types";
 
-const MAX_POINTS = 96;
 const history = new Map<string, ScorePoint[]>();
+const alerts: AlertItem[] = [];
 
 export function appendScore(symbol: string, score: number, now = new Date()) {
-  const points = history.get(symbol) ?? seedHistory(score, now);
+  const points = history.get(symbol) ?? [];
   const last = points.at(-1);
   const at = now.toISOString();
 
@@ -15,7 +16,7 @@ export function appendScore(symbol: string, score: number, now = new Date()) {
     last.at = at;
   }
 
-  history.set(symbol, points.slice(-MAX_POINTS));
+  history.set(symbol, points.slice(-SCORE_HISTORY_LIMIT));
   return history.get(symbol) ?? points;
 }
 
@@ -24,14 +25,20 @@ export function getPreviousScore(symbol: string, fallback: number) {
   return points?.at(-1)?.score ?? fallback;
 }
 
-function seedHistory(score: number, now: Date) {
-  return Array.from({ length: 24 }, (_, index) => {
-    const minutesAgo = (23 - index) * 30;
-    const drift = Math.sin(index / 3) * 5 + Math.cos(index / 5) * 3;
+export function getScoreHistory(symbol: string) {
+  return history.get(symbol) ?? [];
+}
 
-    return {
-      at: new Date(now.getTime() - minutesAgo * 60_000).toISOString(),
-      score: Math.max(1, Math.min(99, Math.round(score + drift)))
-    };
-  });
+export function appendAlerts(items: AlertItem[]) {
+  if (!items.length) {
+    return alerts;
+  }
+
+  alerts.unshift(...items);
+  alerts.splice(ALERT_HISTORY_LIMIT);
+  return alerts;
+}
+
+export function getAlertHistory(limit = ALERT_HISTORY_LIMIT) {
+  return alerts.slice(0, limit);
 }

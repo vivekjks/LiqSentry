@@ -1,60 +1,180 @@
+import { dispatchTelegramAlerts } from "@/lib/alerts";
 import { resolveAssets, type WatchedAsset } from "@/lib/assets";
-import { POLL_INTERVAL_MS, SODEX_ENV, SODEX_SPOT_REST_URL, hasSosoApiKey } from "@/lib/config";
-import { appendScore, getPreviousScore } from "@/lib/history";
+import {
+  EXECUTION_TEST_NOTIONAL_USD,
+  POLL_INTERVAL_MS,
+  SLIPPAGE_ALERT_BPS,
+  SLIPPAGE_WARN_BPS,
+  SODEX_ENV,
+  SODEX_ORDERBOOK_LIMIT,
+  SODEX_SPOT_REST_URL,
+  SOSO_STALE_FALLBACK_MS,
+  hasSosoApiKey
+} from "@/lib/config";
+import { estimateExecution } from "@/lib/execution";
+import {
+  DEPTH_BAND_BPS,
+  SCORE_WEIGHTS,
+  SPREAD_DANGER_BPS,
+  buildScoreModel,
+  calculateLiquidityGapScore,
+  clampScore,
+  getStatus
+} from "@/lib/model";
 import { getOrderBook, getRecentTrades, getTicker } from "@/lib/sodex";
 import { getSosoSignals } from "@/lib/sosovalue";
+import {
+  cacheSnapshot,
+  getAlertHistory,
+  getPreviousScore,
+  getRecentAssetSnapshot,
+  getScoreHistory,
+  getStorageState,
+  persistSnapshot,
+  readCachedSnapshot
+} from "@/lib/storage";
 import type {
   AlertItem,
   AssetScore,
   DashboardSnapshot,
   DepthBar,
-  LiquidityStatus,
   SignalScore,
   SodexOrderBook,
   SodexTicker,
   SodexTrade
 } from "@/lib/types";
 
-const DEPTH_BAND_BPS = 200;
-const SPREAD_DANGER_BPS = 180;
+type SnapshotOptions = {
+  forceRefresh?: boolean;
+  refreshSource?: DashboardSnapshot["refreshSource"];
+  notifyAlerts?: boolean;
+};
 
-export async function getDashboardSnapshot(symbols?: string[]): Promise<DashboardSnapshot> {
-  const now = new Date();
-  const assets: AssetScore[] = [];
+export async function getDashboardSnapshot(
+  symbols?: string[],
+  options: SnapshotOptions = {}
+): Promise<DashboardSnapshot> {
+  if (!options.forceRefresh) {
+    const cached = await readCachedSnapshot();
 
-  for (const asset of resolveAssets(symbols)) {
-    assets.push(await scoreAsset(asset, now));
+    if (cached) {
+      return filterSnapshot(cached, symbols);
+    }
   }
 
-  return {
-    asOf: now.toISOString(),
+  let snapshot: DashboardSnapshot;
+
+  try {
+    snapshot = await refreshDashboardSnapshot({
+      refreshSource: options.refreshSource ?? "api",
+      notifyAlerts: options.notifyAlerts
+    });
+  } catch (error) {
+    const fallbackSnapshot = await readCachedSnapshot({ allowExpired: true });
+
+    if (!fallbackSnapshot) {
+      throw error;
+    }
+
+    snapshot = fallbackSnapshot;
+  }
+
+  return filterSnapshot(snapshot, symbols);
+}
+
+export async function refreshDashboardSnapshot(options: SnapshotOptions = {}) {
+  const now = new Date();
+  const asOf = now.toISOString();
+  const previousSnapshot = await readCachedSnapshot({ allowExpired: true });
+  const scoredAssets = await Promise.all(
+    resolveAssets().map((asset) => scoreAssetSafely(asset, now, previousSnapshot))
+  );
+  const assets = scoredAssets.map((result) => result.asset);
+  const errors = scoredAssets
+    .map((result) => result.error)
+    .filter((error): error is string => Boolean(error));
+  const newAlerts = buildAlerts(assets, now);
+  let snapshot: DashboardSnapshot = {
+    asOf,
     pollIntervalMs: POLL_INTERVAL_MS,
     environment: SODEX_ENV,
     sodexEndpoint: SODEX_SPOT_REST_URL,
     sosoEnabled: hasSosoApiKey(),
+    refreshSource: options.refreshSource ?? "api",
+    model: buildScoreModel({
+      executionTestNotionalUsd: EXECUTION_TEST_NOTIONAL_USD,
+      slippageWarnBps: SLIPPAGE_WARN_BPS,
+      slippageAlertBps: SLIPPAGE_ALERT_BPS
+    }),
+    storage: getStorageState("refresh", asOf),
     assets,
-    alerts: buildAlerts(assets, now)
+    alerts: newAlerts,
+    errors: errors.length ? errors : undefined
   };
+
+  await persistSnapshot(snapshot);
+
+  snapshot = {
+    ...snapshot,
+    assets: await Promise.all(
+      snapshot.assets.map(async (asset) => ({
+        ...asset,
+        history: await getScoreHistory(asset.symbol)
+      }))
+    ),
+    alerts: await getAlertHistory(),
+    storage: getStorageState("refresh", asOf)
+  };
+
+  await cacheSnapshot(snapshot);
+
+  if (options.notifyAlerts) {
+    await dispatchTelegramAlerts(newAlerts).catch(() => undefined);
+  }
+
+  return snapshot;
 }
 
-async function scoreAsset(asset: WatchedAsset, now: Date): Promise<AssetScore> {
+async function scoreAssetSafely(
+  asset: WatchedAsset,
+  now: Date,
+  previousSnapshot?: DashboardSnapshot
+) {
+  try {
+    return {
+      asset: await scoreAsset(asset, now, previousSnapshot)
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown SoDEX scoring error";
+
+    return {
+      asset: await buildFallbackAsset(asset, now, message, previousSnapshot),
+      error: `${asset.symbol}: ${message}`
+    };
+  }
+}
+
+async function scoreAsset(
+  asset: WatchedAsset,
+  now: Date,
+  previousSnapshot?: DashboardSnapshot
+): Promise<AssetScore> {
+  const previousScore = await getPreviousScore(asset.symbol, 50);
   const [orderBook, trades, ticker] = await Promise.all([
-    getOrderBook(asset.sodexSymbol, 40),
+    getOrderBook(asset.sodexSymbol, SODEX_ORDERBOOK_LIMIT),
     getRecentTrades(asset.sodexSymbol, 80),
     getTicker(asset.sodexSymbol)
   ]);
   const soso = await getSosoSignals(asset.sosoSymbol, ticker);
   const orderSignals = deriveOrderSignals(orderBook, trades, ticker);
-  const previousScore = getPreviousScore(asset.symbol, 50);
-  const score = Math.round(
-    orderSignals.depth.score * 0.35 +
-      orderSignals.spread.score * 0.25 +
-      soso.flowScore * 0.25 +
-      soso.sentimentScore * 0.15
-  );
-  const history = appendScore(asset.symbol, score, now);
+  const score = calculateLiquidityGapScore({
+    depth: orderSignals.depth.score,
+    spread: orderSignals.spread.score,
+    flow: soso.flowScore,
+    sentiment: soso.sentimentScore
+  });
 
-  return {
+  const liveAsset: AssetScore = {
     symbol: asset.symbol,
     name: asset.name,
     sodexSymbol: asset.sodexSymbol,
@@ -72,27 +192,256 @@ async function scoreAsset(asset: WatchedAsset, now: Date): Promise<AssetScore> {
     blockTime: orderBook.blockTime,
     source: {
       sodex: "live",
-      soso: soso.source
+      soso: soso.source,
+      ssi: soso.ssiSource
     },
     signals: {
-      depth: orderSignals.depth,
-      spread: orderSignals.spread,
-      flow: {
-        label: "SoSoValue Flow",
-        score: Math.round(soso.flowScore),
-        value: formatSignedUsd(soso.netFlowUsd ?? 0),
-        detail: soso.flowDetail
-      },
-      sentiment: {
-        label: "News Sentiment",
-        score: Math.round(soso.sentimentScore),
-        value: soso.source === "live" ? `${soso.news.length} articles` : "neutral",
-        detail: soso.sentimentDetail
-      }
+      depth: weightedSignal(orderSignals.depth, SCORE_WEIGHTS.depth),
+      spread: weightedSignal(orderSignals.spread, SCORE_WEIGHTS.spread),
+      flow: weightedSignal(
+        {
+          label: "SoSoValue Flow",
+          score: Math.round(soso.flowScore),
+          value: formatSignedUsd(soso.netFlowUsd ?? 0),
+          detail: soso.flowDetail
+        },
+        SCORE_WEIGHTS.flow
+      ),
+      sentiment: weightedSignal(
+        {
+          label: "News Sentiment",
+          score: Math.round(soso.sentimentScore),
+          value: soso.source === "live" ? `${soso.news.length} articles` : "neutral",
+          detail: soso.sentimentDetail
+        },
+        SCORE_WEIGHTS.sentiment
+      )
     },
+    execution: orderSignals.execution,
+    indexContext: soso.indexContext,
     orderbook: orderSignals.orderbook,
-    history,
+    history: [],
     news: soso.news
+  };
+
+  return applyMarketContextFallback(
+    liveAsset,
+    await getRecentMarketContext(asset.symbol, now, previousSnapshot)
+  );
+}
+
+async function getRecentMarketContext(
+  symbol: string,
+  now: Date,
+  previousSnapshot?: DashboardSnapshot
+) {
+  const previousAsset = previousSnapshot?.assets.find((asset) => asset.symbol === symbol);
+
+  if (
+    previousAsset &&
+    isRecentEnough(previousAsset.updatedAt, now) &&
+    hasUsableMarketContext(previousAsset)
+  ) {
+    return previousAsset;
+  }
+
+  return getRecentAssetSnapshot(symbol, SOSO_STALE_FALLBACK_MS);
+}
+
+function hasUsableMarketContext(asset: AssetScore) {
+  return asset.source.soso !== "error" || asset.source.ssi !== "error";
+}
+
+function isRecentEnough(timestamp: string, now: Date) {
+  const parsed = Date.parse(timestamp);
+  return Number.isFinite(parsed) && now.getTime() - parsed <= SOSO_STALE_FALLBACK_MS;
+}
+
+function applyMarketContextFallback(current: AssetScore, previous?: AssetScore) {
+  if (!previous) {
+    return current;
+  }
+
+  let source = current.source;
+  let flow = current.signals.flow;
+  let sentiment = current.signals.sentiment;
+  let news = current.news;
+  let indexContext = current.indexContext;
+
+  if (current.source.soso === "error" && previous.source.soso !== "error") {
+    source = { ...source, soso: "fallback" };
+    flow = staleSignal(previous.signals.flow, SCORE_WEIGHTS.flow, "SoSoValue flow");
+    sentiment = staleSignal(
+      previous.signals.sentiment,
+      SCORE_WEIGHTS.sentiment,
+      "SoSoValue news"
+    );
+    news = previous.news;
+  }
+
+  if (current.source.ssi === "error" && previous.source.ssi !== "error") {
+    source = { ...source, ssi: "fallback" };
+    indexContext = previous.indexContext
+      ? {
+          ...previous.indexContext,
+          source: "fallback",
+          detail: `Stale SSI context from the last successful refresh. ${previous.indexContext.detail}`
+        }
+      : current.indexContext;
+  }
+
+  if (source === current.source) {
+    return current;
+  }
+
+  const score = calculateLiquidityGapScore({
+    depth: current.signals.depth.score,
+    spread: current.signals.spread.score,
+    flow: flow.score,
+    sentiment: sentiment.score
+  });
+
+  return {
+    ...current,
+    score,
+    status: getStatus(score),
+    source,
+    signals: {
+      ...current.signals,
+      flow,
+      sentiment
+    },
+    indexContext,
+    news
+  };
+}
+
+function staleSignal(signal: SignalScore, weight: number, label: string) {
+  return weightedSignal(
+    {
+      label: signal.label,
+      score: signal.score,
+      value: signal.value,
+      detail: `Stale ${label} from the last successful refresh. Current upstream fetch failed. ${signal.detail}`
+    },
+    weight
+  );
+}
+
+async function buildFallbackAsset(
+  asset: WatchedAsset,
+  now: Date,
+  error: string,
+  previousSnapshot?: DashboardSnapshot
+): Promise<AssetScore> {
+  const previousAsset = previousSnapshot?.assets.find(
+    (snapshotAsset) => snapshotAsset.symbol === asset.symbol
+  );
+  const detail = `Last known snapshot is shown because SoDEX refresh failed: ${error}`;
+
+  if (previousAsset) {
+    return {
+      ...previousAsset,
+      previousScore: previousAsset.score,
+      updatedAt: now.toISOString(),
+      source: {
+        ...previousAsset.source,
+        sodex: "fallback"
+      },
+      signals: {
+        ...previousAsset.signals,
+        depth: {
+          ...previousAsset.signals.depth,
+          detail
+        },
+        spread: {
+          ...previousAsset.signals.spread,
+          detail
+        }
+      },
+      execution: {
+        ...previousAsset.execution,
+        detail: `Last known execution test. ${detail}`
+      },
+      error
+    };
+  }
+
+  const previousScore = await getPreviousScore(asset.symbol, 50);
+
+  return {
+    symbol: asset.symbol,
+    name: asset.name,
+    sodexSymbol: asset.sodexSymbol,
+    score: 0,
+    previousScore,
+    status: "Alert",
+    accent: asset.accent,
+    updatedAt: now.toISOString(),
+    price: 0,
+    spreadBps: 10_000,
+    bidDepthUsd: 0,
+    askDepthUsd: 0,
+    recentVolumeUsd: 0,
+    source: {
+      sodex: "fallback",
+      soso: "error",
+      ssi: "error"
+    },
+    signals: {
+      depth: weightedSignal(
+        {
+          label: "Depth Ratio",
+          score: 0,
+          value: "unavailable",
+          detail
+        },
+        SCORE_WEIGHTS.depth
+      ),
+      spread: weightedSignal(
+        {
+          label: "Spread Health",
+          score: 0,
+          value: "unavailable",
+          detail
+        },
+        SCORE_WEIGHTS.spread
+      ),
+      flow: weightedSignal(
+        {
+          label: "SoSoValue Flow",
+          score: 50,
+          value: "neutral",
+          detail: "Neutral flow because the primary SoDEX refresh failed."
+        },
+        SCORE_WEIGHTS.flow
+      ),
+      sentiment: weightedSignal(
+        {
+          label: "News Sentiment",
+          score: 50,
+          value: "neutral",
+          detail: "Neutral sentiment because the primary SoDEX refresh failed."
+        },
+        SCORE_WEIGHTS.sentiment
+      )
+    },
+    execution: {
+      notionalUsd: EXECUTION_TEST_NOTIONAL_USD,
+      buySlippageBps: 10_000,
+      sellSlippageBps: 10_000,
+      buyFillPct: 0,
+      sellFillPct: 0,
+      risk: "Fail",
+      detail: "Execution test unavailable because SoDEX refresh failed."
+    },
+    orderbook: {
+      bids: [],
+      asks: []
+    },
+    history: await getScoreHistory(asset.symbol),
+    news: [],
+    error
   };
 }
 
@@ -106,19 +455,25 @@ function deriveOrderSignals(
   const lastPrice = asNumber(ticker?.lastPx);
   const price = bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) / 2 : lastPrice;
   const spreadBps =
-    bestBid > 0 && bestAsk > 0 && price > 0 ? ((bestAsk - bestBid) / price) * 10_000 : 10_000;
-  const bidBars = toDepthBars(orderBook.bids).slice(0, 16);
-  const askBars = toDepthBars(orderBook.asks).slice(0, 16);
-  const bidDepthUsd = bandDepth(bidBars, price, "bid");
-  const askDepthUsd = bandDepth(askBars, price, "ask");
+    bestBid > 0 && bestAsk > 0 && price > 0
+      ? Math.max(0, ((bestAsk - bestBid) / price) * 10_000)
+      : 10_000;
+  const allBidBars = toDepthBars(orderBook.bids);
+  const allAskBars = toDepthBars(orderBook.asks);
+  const displayBidBars = allBidBars.slice(0, 16);
+  const displayAskBars = allAskBars.slice(0, 16);
+  const bidDepthUsd = bandDepth(allBidBars, price, "bid");
+  const askDepthUsd = bandDepth(allAskBars, price, "ask");
   const totalDepthUsd = bidDepthUsd + askDepthUsd;
   const balance =
     Math.max(bidDepthUsd, askDepthUsd) > 0
       ? Math.min(bidDepthUsd, askDepthUsd) / Math.max(bidDepthUsd, askDepthUsd)
       : 0;
   const depthValue = Math.min(1, Math.log10(totalDepthUsd + 1) / 5.5);
-  const depthScore = Math.round(100 * depthValue * (0.65 + balance * 0.35));
-  const spreadScore = Math.round(Math.max(0, 100 - (spreadBps / SPREAD_DANGER_BPS) * 100));
+  const depthScore = Math.round(clampScore(100 * depthValue * (0.65 + balance * 0.35)));
+  const spreadScore = Math.round(
+    clampScore(100 - (spreadBps / SPREAD_DANGER_BPS) * 100)
+  );
   const recentVolumeUsd = trades.reduce(
     (total, trade) => total + asNumber(trade.p) * asNumber(trade.q),
     0
@@ -130,12 +485,22 @@ function deriveOrderSignals(
     bidDepthUsd,
     askDepthUsd,
     recentVolumeUsd,
+    execution: estimateExecution({
+      bids: allBidBars,
+      asks: allAskBars,
+      midPrice: price,
+      notionalUsd: EXECUTION_TEST_NOTIONAL_USD,
+      warnBps: SLIPPAGE_WARN_BPS,
+      alertBps: SLIPPAGE_ALERT_BPS
+    }),
     depth: {
       label: "Depth Ratio",
       score: depthScore,
       value: formatUsd(totalDepthUsd),
-      detail: `${formatUsd(bidDepthUsd)} bid / ${formatUsd(askDepthUsd)} ask inside ${DEPTH_BAND_BPS} bps`
-    } satisfies SignalScore,
+      detail: `${formatUsd(bidDepthUsd)} bid / ${formatUsd(
+        askDepthUsd
+      )} ask inside ${DEPTH_BAND_BPS} bps`
+    },
     spread: {
       label: "Spread Health",
       score: spreadScore,
@@ -143,12 +508,23 @@ function deriveOrderSignals(
       detail:
         spreadBps <= 25
           ? "Tight top-of-book spread"
-          : "Spread is widening versus the Wave 1 safety band"
-    } satisfies SignalScore,
+          : "Spread is widening versus the published danger band"
+    },
     orderbook: {
-      bids: bidBars,
-      asks: askBars
+      bids: displayBidBars,
+      asks: displayAskBars
     }
+  };
+}
+
+function weightedSignal(
+  signal: Omit<SignalScore, "weight" | "contribution">,
+  weight: number
+): SignalScore {
+  return {
+    ...signal,
+    weight,
+    contribution: Number((signal.score * weight).toFixed(1))
   };
 }
 
@@ -182,36 +558,55 @@ function bandDepth(levels: DepthBar[], mid: number, side: "bid" | "ask") {
 }
 
 function buildAlerts(assets: AssetScore[], now: Date): AlertItem[] {
-  return assets
-    .filter((asset) => asset.status !== "Safe" || asset.score < asset.previousScore - 8)
-    .map((asset, index) => {
-      const severity = asset.score < 20 ? "Alert" : "Watch";
-      const direction =
-        asset.score < asset.previousScore
-          ? `down ${asset.previousScore - asset.score} pts`
-          : "inside warning band";
+  return assets.flatMap((asset, index) => {
+    if (asset.source.sodex !== "live") {
+      return [];
+    }
 
-      return {
-        id: `${asset.symbol}-${now.getTime()}-${index}`,
-        asset: asset.symbol,
-        severity,
-        score: asset.score,
-        message: `${asset.symbol} liquidity ${direction}; spread ${Math.round(asset.spreadBps)} bps, bid depth ${formatUsd(asset.bidDepthUsd)}.`,
-        createdAt: now.toISOString()
-      };
-    });
+    const previousStatus = getStatus(asset.previousScore);
+    const scoreDrop = asset.previousScore - asset.score;
+    const enteredWarning = asset.status !== "Safe" && previousStatus === "Safe";
+    const escalated = asset.status === "Alert" && previousStatus !== "Alert";
+    const worsened = asset.status !== "Safe" && scoreDrop >= 8;
+
+    if (!enteredWarning && !escalated && !worsened) {
+      return [];
+    }
+
+    const reason = escalated
+      ? "escalated into Alert"
+      : enteredWarning
+        ? `entered ${asset.status}`
+        : `dropped ${scoreDrop} points inside the warning band`;
+
+    return {
+      id: `${asset.symbol}-${asset.status}-${now.getTime()}-${index}`,
+      asset: asset.symbol,
+      severity: asset.status,
+      score: asset.score,
+      message: `${asset.symbol} ${reason}; spread ${Math.round(
+        asset.spreadBps
+      )} bps, bid depth ${formatUsd(asset.bidDepthUsd)}, ${formatUsd(
+        asset.execution.notionalUsd
+      )} execution test ${asset.execution.risk}.`,
+      createdAt: now.toISOString()
+    };
+  });
 }
 
-function getStatus(score: number): LiquidityStatus {
-  if (score < 20) {
-    return "Alert";
+function filterSnapshot(snapshot: DashboardSnapshot, symbols?: string[]) {
+  if (!symbols?.length) {
+    return snapshot;
   }
 
-  if (score < 40) {
-    return "Watch";
-  }
+  const wanted = new Set(symbols.map((symbol) => symbol.trim().toUpperCase()));
+  const assets = snapshot.assets.filter((asset) => wanted.has(asset.symbol));
 
-  return "Safe";
+  return {
+    ...snapshot,
+    assets,
+    alerts: snapshot.alerts.filter((alert) => wanted.has(alert.asset))
+  };
 }
 
 function asNumber(value: unknown, fallback = 0) {
@@ -220,21 +615,22 @@ function asNumber(value: unknown, fallback = 0) {
 }
 
 function formatUsd(value: number) {
+  const sign = value < 0 ? "-" : "";
   const absolute = Math.abs(value);
 
   if (absolute >= 1_000_000_000) {
-    return `$${(value / 1_000_000_000).toFixed(2)}B`;
+    return `${sign}$${(absolute / 1_000_000_000).toFixed(2)}B`;
   }
 
   if (absolute >= 1_000_000) {
-    return `$${(value / 1_000_000).toFixed(2)}M`;
+    return `${sign}$${(absolute / 1_000_000).toFixed(2)}M`;
   }
 
   if (absolute >= 1_000) {
-    return `$${(value / 1_000).toFixed(1)}K`;
+    return `${sign}$${(absolute / 1_000).toFixed(1)}K`;
   }
 
-  return `$${value.toFixed(0)}`;
+  return `${sign}$${absolute.toFixed(0)}`;
 }
 
 function formatSignedUsd(value: number) {

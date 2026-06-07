@@ -11,7 +11,9 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 .next-dev-*.log
+.next-start-*.log
 *.tsbuildinfo
 .DS_Store
 
 .vercel
+.env*.local

@@ -32,11 +32,38 @@ export type SodexTicker = {
 export type SignalScore = {
   label: string;
   score: number;
+  weight: number;
+  contribution: number;
   value: string;
   detail: string;
 };
 
 export type LiquidityStatus = "Safe" | "Watch" | "Alert";
+export type SourceState = "live" | "fallback" | "neutral" | "error" | "disabled";
+
+export type ExecutionRisk = "Pass" | "Degraded" | "Fail";
+
+export type ExecutionValidation = {
+  notionalUsd: number;
+  buySlippageBps: number;
+  sellSlippageBps: number;
+  buyFillPct: number;
+  sellFillPct: number;
+  risk: ExecutionRisk;
+  detail: string;
+};
+
+export type IndexContext = {
+  ticker: string;
+  label: string;
+  price: number;
+  changePct24h: number;
+  roi7d: number;
+  roi1m: number;
+  constituentWeight?: number;
+  source: Exclude<SourceState, "disabled">;
+  detail: string;
+};
 
 export type AssetScore = {
   symbol: string;
@@ -56,7 +83,8 @@ export type AssetScore = {
   blockTime?: number;
   source: {
     sodex: "live" | "fallback";
-    soso: "live" | "neutral" | "error";
+    soso: "live" | "neutral" | "fallback" | "error";
+    ssi: "live" | "neutral" | "fallback" | "error";
   };
   signals: {
     depth: SignalScore;
@@ -64,12 +92,15 @@ export type AssetScore = {
     flow: SignalScore;
     sentiment: SignalScore;
   };
+  execution: ExecutionValidation;
+  indexContext?: IndexContext;
   orderbook: {
     bids: DepthBar[];
     asks: DepthBar[];
   };
   history: ScorePoint[];
   news: NewsItem[];
+  error?: string;
 };
 
 export type DepthBar = {
@@ -99,12 +130,46 @@ export type AlertItem = {
   createdAt: string;
 };
 
+export type ScoreModel = {
+  version: string;
+  depthBandBps: number;
+  spreadDangerBps: number;
+  weights: Record<keyof AssetScore["signals"], number>;
+  thresholds: Array<{
+    status: LiquidityStatus;
+    minScore: number;
+    maxScore: number;
+    meaning: string;
+  }>;
+  executionTestNotionalUsd: number;
+  slippageWarnBps: number;
+  slippageAlertBps: number;
+};
+
+export type StorageState = {
+  cache: "redis" | "postgres" | "memory";
+  history: "postgres" | "memory";
+  alerts: "postgres" | "memory";
+  latestSnapshot: "hit" | "miss" | "refresh";
+  cacheAgeMs: number;
+  lastPersistedAt?: string;
+};
+
+export type StorageHealth = {
+  redis: "ok" | "disabled" | "error";
+  postgres: "ok" | "disabled" | "error";
+};
+
 export type DashboardSnapshot = {
   asOf: string;
   pollIntervalMs: number;
   environment: string;
   sodexEndpoint: string;
   sosoEnabled: boolean;
+  refreshSource: "api" | "worker" | "cli";
+  model: ScoreModel;
+  storage: StorageState;
   assets: AssetScore[];
   alerts: AlertItem[];
+  errors?: string[];
 };

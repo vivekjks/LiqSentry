@@ -1,6 +1,6 @@
-import { SOSOVALUE_BASE_URL } from "@/lib/config";
+import { SOSOVALUE_BASE_URL, SOSOVALUE_INDEX_TICKERS } from "@/lib/config";
 import { fetchJson, toQuery } from "@/lib/http";
-import type { NewsItem, SodexTicker } from "@/lib/types";
+import type { IndexContext, NewsItem, SodexTicker } from "@/lib/types";
 
 type SosoEnvelope<T> = {
   code: number;
@@ -34,6 +34,22 @@ type NewsSearchResponse = {
   }>;
 };
 
+type IndexSnapshot = {
+  price?: number | string;
+  change_pct_24h?: number | string;
+  "24h_change_pct"?: number | string;
+  roi_7d?: number | string;
+  "7day_roi"?: number | string;
+  roi_1m?: number | string;
+  "1month_roi"?: number | string;
+};
+
+type IndexConstituent = {
+  currency_id?: string;
+  symbol?: string;
+  weight?: number | string;
+};
+
 type Cached<T> = {
   expiresAt: number;
   value: T;
@@ -41,11 +57,13 @@ type Cached<T> = {
 
 export type SosoSignals = {
   source: "live" | "neutral" | "error";
+  ssiSource: "live" | "neutral" | "error";
   flowScore: number;
   flowDetail: string;
   netFlowUsd?: number;
   sentimentScore: number;
   sentimentDetail: string;
+  indexContext?: IndexContext;
   news: NewsItem[];
   error?: string;
 };
@@ -56,6 +74,11 @@ const KNOWN_CURRENCY_IDS: Record<string, string> = {
   BTC: "1673723677362319866",
   ETH: "1673723677362319867",
   SOL: "1673723677362319875"
+};
+const SYMBOL_ALIASES: Record<string, string[]> = {
+  BTC: ["btc", "bitcoin"],
+  ETH: ["eth", "ethereum"],
+  SOL: ["sol", "solana"]
 };
 
 function getApiKey() {
@@ -120,18 +143,24 @@ async function fetchSoso<T>(path: string) {
 }
 
 async function getCurrencyId(symbol: string) {
-  const knownId = KNOWN_CURRENCY_IDS[symbol.toUpperCase()];
+  const upperSymbol = symbol.toUpperCase();
 
-  if (knownId) {
-    return knownId;
+  try {
+    const currencies = await cached("soso:currencies", 5 * 60_000, () =>
+      fetchSoso<CurrencyListItem[]>("/currencies")
+    );
+    const resolvedId = currencies.find(
+      (currency) => currency.symbol.toUpperCase() === upperSymbol
+    )?.currency_id;
+
+    if (resolvedId) {
+      return resolvedId;
+    }
+  } catch {
+    // Fall through to known IDs so a currency-list hiccup does not block core assets.
   }
 
-  const currencies = await cached("soso:currencies", 5 * 60_000, () =>
-    fetchSoso<CurrencyListItem[]>("/currencies")
-  );
-
-  return currencies.find((currency) => currency.symbol.toUpperCase() === symbol)
-    ?.currency_id;
+  return KNOWN_CURRENCY_IDS[upperSymbol];
 }
 
 async function getMarketSnapshot(symbol: string) {
@@ -166,8 +195,55 @@ async function getNews(symbol: string) {
   };
 }
 
+async function getIndexContext(symbol: string): Promise<IndexContext | undefined> {
+  const aliases = SYMBOL_ALIASES[symbol.toUpperCase()] ?? [symbol.toLowerCase()];
+
+  for (const ticker of SOSOVALUE_INDEX_TICKERS) {
+    const constituents = await cached(`soso:index:${ticker}:constituents`, 60_000, () =>
+      fetchSoso<IndexConstituent[]>(`/indices/${ticker}/constituents`)
+    );
+    const constituent = constituents.find((item) =>
+      aliases.includes(String(item.symbol ?? "").toLowerCase())
+    );
+
+    if (!constituent) {
+      continue;
+    }
+
+    const snapshot = await cached(`soso:index:${ticker}:snapshot`, 30_000, () =>
+      fetchSoso<IndexSnapshot>(`/indices/${ticker}/market-snapshot`)
+    );
+    const changePct24h = asNumber(
+      snapshot.change_pct_24h,
+      snapshot["24h_change_pct"] ?? 0
+    );
+    const roi7d = asNumber(snapshot.roi_7d, snapshot["7day_roi"] ?? 0);
+    const roi1m = asNumber(snapshot.roi_1m, snapshot["1month_roi"] ?? 0);
+    const parsedWeight = Number(constituent.weight);
+    const weight = Number.isFinite(parsedWeight) ? parsedWeight : undefined;
+
+    return {
+      ticker,
+      label: formatIndexLabel(ticker),
+      price: asNumber(snapshot.price),
+      changePct24h,
+      roi7d,
+      roi1m,
+      constituentWeight: weight,
+      source: "live",
+      detail: `${formatIndexLabel(ticker)} context: ${formatPercent(
+        changePct24h
+      )} 24h, ${formatPercent(roi7d)} 7d${
+        weight !== undefined ? `, ${formatPercent(weight)} constituent weight` : ""
+      }`
+    };
+  }
+
+  return undefined;
+}
+
 function scoreFlow(snapshot: CurrencySnapshot | undefined, ticker?: SodexTicker) {
-  const changePct = asNumber(snapshot?.change_pct_24h, ticker?.changePct ?? 0);
+  const changePct = normalizePercent(asNumber(snapshot?.change_pct_24h, ticker?.changePct ?? 0));
   const turnover = asNumber(snapshot?.turnover_24h, ticker?.quoteVolume ?? 0);
   const volumeConfidence = Math.min(1, Math.max(0.2, Math.log10(turnover + 1) / 10));
   const score = Math.min(100, Math.max(0, 50 + changePct * 4 * volumeConfidence));
@@ -248,6 +324,7 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
 
     return {
       source: "neutral",
+      ssiSource: "neutral",
       flowScore: fallback.score,
       flowDetail: `${fallback.detail} because SoSoValue key is not configured`,
       netFlowUsd: fallback.netFlowUsd,
@@ -258,41 +335,55 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
   }
 
   try {
-    const [snapshotResult, newsResult] = await Promise.allSettled([
+    const [snapshotResult, newsResult, indexResult] = await Promise.allSettled([
       getMarketSnapshot(symbol),
-      getNews(symbol)
+      getNews(symbol),
+      getIndexContext(symbol)
     ]);
     const snapshot =
       snapshotResult.status === "fulfilled" ? snapshotResult.value : undefined;
     const news = newsResult.status === "fulfilled" ? newsResult.value : undefined;
-
-    if (!snapshot && !news) {
-      const reason =
-        snapshotResult.status === "rejected"
-          ? snapshotResult.reason
-          : newsResult.status === "rejected"
-            ? newsResult.reason
-            : undefined;
-      throw reason instanceof Error ? reason : new Error("SoSoValue calls failed");
-    }
+    const indexContext =
+      indexResult.status === "fulfilled" ? indexResult.value : undefined;
 
     const flow = scoreFlow(snapshot, ticker);
     const sentiment = news
       ? scoreSentiment(news)
       : {
           score: 52,
-          detail: "Neutral sentiment fallback; SoSoValue news was rate-limited",
+          detail:
+            snapshot || indexContext
+              ? "Neutral sentiment fallback; SoSoValue news was rate-limited"
+              : "Neutral sentiment fallback after SoSoValue API error",
           news: []
         };
+    const source = snapshot || news ? "live" : "error";
+    const error =
+      source === "error"
+        ? [
+            snapshotResult.status === "rejected" ? snapshotResult.reason : undefined,
+            newsResult.status === "rejected" ? newsResult.reason : undefined
+          ].find((reason): reason is Error => reason instanceof Error)?.message ??
+          "SoSoValue calls failed"
+        : undefined;
 
     return {
-      source: "live",
+      source,
+      ssiSource:
+        indexContext
+          ? "live"
+          : indexResult.status === "rejected"
+            ? "error"
+            : "neutral",
       flowScore: flow.score,
-      flowDetail: flow.detail,
+      flowDetail:
+        source === "live" ? flow.detail : `${flow.detail}; SoSoValue fallback after API error`,
       netFlowUsd: flow.netFlowUsd,
       sentimentScore: sentiment.score,
       sentimentDetail: sentiment.detail,
-      news: sentiment.news
+      indexContext,
+      news: sentiment.news,
+      error
     } satisfies SosoSignals;
   } catch (error) {
     const fallback = scoreFlow(undefined, ticker);
@@ -300,6 +391,7 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
 
     return {
       source: "error",
+      ssiSource: "error",
       flowScore: fallback.score,
       flowDetail: `${fallback.detail}; SoSoValue fallback after API error`,
       netFlowUsd: fallback.netFlowUsd,
@@ -320,13 +412,19 @@ function stripHtml(value: string) {
 }
 
 function formatReleaseTime(value: number | string | undefined) {
-  const timestamp = Number(value);
+  const rawTimestamp = Number(value);
 
-  if (!Number.isFinite(timestamp)) {
+  if (!Number.isFinite(rawTimestamp)) {
     return undefined;
   }
 
+  const timestamp = rawTimestamp < 1_000_000_000_000 ? rawTimestamp * 1_000 : rawTimestamp;
+
   return new Date(timestamp).toISOString();
+}
+
+function normalizePercent(value: number) {
+  return Math.abs(value) <= 1 ? value * 100 : value;
 }
 
 function formatUsd(value: number) {
@@ -346,4 +444,22 @@ function formatUsd(value: number) {
   }
 
   return `${sign}$${absolute.toFixed(0)}`;
+}
+
+function formatIndexLabel(ticker: string) {
+  const normalized = ticker.trim().toLowerCase();
+
+  if (normalized === "ssimag7") {
+    return "SSI MAG7";
+  }
+
+  if (normalized === "ssilayer1") {
+    return "SSI Layer1";
+  }
+
+  return normalized.replace(/^ssi/, "SSI ").toUpperCase();
+}
+
+function formatPercent(value: number) {
+  return `${normalizePercent(value).toFixed(2)}%`;
 }
