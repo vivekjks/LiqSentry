@@ -55,6 +55,7 @@ export async function GET(request: Request, context: RouteContext) {
       environment: snapshot.environment,
       model: snapshot.model,
       storage: snapshot.storage,
+      macroContext: snapshot.macroContext,
       asset: score
     });
   } catch (error) {

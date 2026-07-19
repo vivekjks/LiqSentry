@@ -26,6 +26,10 @@ function readString(name: string) {
   return value ? value : undefined;
 }
 
+function readBaseUrl(name: string, fallback: string) {
+  return (readString(name) ?? fallback).replace(/\/+$/, "");
+}
+
 function readList(name: string, fallback: string[]) {
   const value = readString(name);
 
@@ -41,19 +45,46 @@ function readList(name: string, fallback: string[]) {
   return items.length ? items : fallback;
 }
 
+function readEnum<T extends string>(name: string, allowed: readonly T[], fallback: T) {
+  const value = readString(name)?.toLowerCase() as T | undefined;
+
+  return value && allowed.includes(value) ? value : fallback;
+}
+
+const SOSOVALUE_LANGUAGES = [
+  "en",
+  "zh",
+  "tc",
+  "ja",
+  "vi",
+  "es",
+  "pt",
+  "ru",
+  "tr",
+  "fr"
+] as const;
+
 export const POLL_INTERVAL_MS = readNumber("POLL_INTERVAL_MS", 30_000, 5_000);
 
-export const SOSOVALUE_BASE_URL =
-  readString("SOSOVALUE_BASE_URL") ?? "https://openapi.sosovalue.com/openapi/v1";
+export const SOSOVALUE_BASE_URL = readBaseUrl(
+  "SOSOVALUE_BASE_URL",
+  "https://openapi.sosovalue.com/openapi/v1"
+);
+export const SOSOVALUE_NEWS_LANGUAGE = readEnum(
+  "SOSOVALUE_NEWS_LANGUAGE",
+  SOSOVALUE_LANGUAGES,
+  "en"
+);
 
 export const SODEX_ENV: SodexEnvironment =
   process.env.SODEX_ENV === "mainnet" ? "mainnet" : "testnet";
 
-export const SODEX_SPOT_REST_URL =
-  readString("SODEX_SPOT_REST_URL") ??
-  (SODEX_ENV === "mainnet"
+export const SODEX_SPOT_REST_URL = readBaseUrl(
+  "SODEX_SPOT_REST_URL",
+  SODEX_ENV === "mainnet"
     ? "https://mainnet-gw.sodex.dev/api/v1/spot"
-    : "https://testnet-gw.sodex.dev/api/v1/spot");
+    : "https://testnet-gw.sodex.dev/api/v1/spot"
+);
 
 export const REQUEST_TIMEOUT_MS = readNumber("REQUEST_TIMEOUT_MS", 8_000, 1_000);
 export const SODEX_ORDERBOOK_LIMIT = readNumber("SODEX_ORDERBOOK_LIMIT", 200, 10, 1_000);
@@ -89,6 +120,41 @@ export const SOSO_STALE_FALLBACK_MS = readNumber(
   6 * 60 * 60_000,
   60_000
 );
+export const SOSOVALUE_RATE_LIMIT_COOLDOWN_MS = readNumber(
+  "SOSOVALUE_RATE_LIMIT_COOLDOWN_MS",
+  60_000,
+  1_000,
+  5 * 60_000
+);
+export const SOSOVALUE_MAX_REQUESTS_PER_MINUTE = readNumber(
+  "SOSOVALUE_MAX_REQUESTS_PER_MINUTE",
+  18,
+  1,
+  20
+);
+export const SOSOVALUE_MACRO_LOOKAHEAD_DAYS = readNumber(
+  "SOSOVALUE_MACRO_LOOKAHEAD_DAYS",
+  14,
+  1,
+  90
+);
+export const SOSOVALUE_MACRO_HISTORY_LIMIT = readNumber(
+  "SOSOVALUE_MACRO_HISTORY_LIMIT",
+  6,
+  1,
+  100
+);
+export const SOSOVALUE_MACRO_HISTORY_EVENTS = readNumber(
+  "SOSOVALUE_MACRO_HISTORY_EVENTS",
+  3,
+  0,
+  10
+);
+export const LIQSENTRY_WATCHLIST = readList("LIQSENTRY_WATCHLIST", [
+  "BTC",
+  "ETH",
+  "SOL"
+]).map((symbol) => symbol.toUpperCase());
 export const REDIS_URL =
   readString("REDIS_URL") ?? readString("KV_URL") ?? readString("UPSTASH_REDIS_URL");
 const EXPLICIT_DATABASE_URL = readString("DATABASE_URL");
@@ -103,8 +169,10 @@ export const LIQSENTRY_REFRESH_SECRET = readString("LIQSENTRY_REFRESH_SECRET");
 export const CRON_SECRET = readString("CRON_SECRET");
 export const TELEGRAM_BOT_TOKEN = readString("TELEGRAM_BOT_TOKEN");
 export const TELEGRAM_CHAT_ID = readString("TELEGRAM_CHAT_ID");
-export const TELEGRAM_API_BASE_URL =
-  readString("TELEGRAM_API_BASE_URL") ?? "https://api.telegram.org";
+export const TELEGRAM_API_BASE_URL = readBaseUrl(
+  "TELEGRAM_API_BASE_URL",
+  "https://api.telegram.org"
+);
 export const SOSOVALUE_INDEX_TICKERS = readList("SOSOVALUE_INDEX_TICKERS", [
   "ssimag7",
   "ssilayer1"

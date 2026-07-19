@@ -3,6 +3,7 @@
 import {
   Activity,
   Bell,
+  CalendarClock,
   Clipboard,
   Database,
   ExternalLink,
@@ -21,7 +22,7 @@ import { DepthChart } from "@/components/depth-chart";
 import { HistoryLine } from "@/components/history-line";
 import { SignalGrid } from "@/components/signal-grid";
 import { StatusPill } from "@/components/status-pill";
-import type { AssetScore, DashboardSnapshot } from "@/lib/types";
+import type { AssetScore, DashboardSnapshot, MacroContext } from "@/lib/types";
 
 type DashboardProps = {
   initialSnapshot: DashboardSnapshot;
@@ -68,6 +69,7 @@ export function Dashboard({ initialSnapshot, initialView = "overview" }: Dashboa
     snapshot.assets.find((asset) => asset.symbol === selectedSymbol) ?? snapshot.assets[0];
   const apiPath = selectedAsset ? `/api/score/${selectedAsset.symbol}` : "/api/scores";
   const pageCopy = PAGE_COPY[initialView];
+  const macroContext = snapshot.macroContext;
 
   const refresh = useCallback(async (force = false) => {
     setLoading(true);
@@ -212,6 +214,11 @@ export function Dashboard({ initialSnapshot, initialView = "overview" }: Dashboa
           label="Alert log"
           value={String(snapshot.alerts.length)}
         />
+        <Metric
+          icon={<CalendarClock aria-hidden size={18} />}
+          label="Macro watch"
+          value={formatMacroMetric(macroContext)}
+        />
       </section>
 
       <section className="control-band" aria-label="Asset controls">
@@ -241,6 +248,13 @@ export function Dashboard({ initialSnapshot, initialView = "overview" }: Dashboa
       </section>
 
       {error ? <p className="global-error">{error}</p> : null}
+      {snapshot.errors?.length ? (
+        <div className="global-error" role="status">
+          {snapshot.errors.slice(0, 3).map((snapshotError) => (
+            <p key={snapshotError}>{snapshotError}</p>
+          ))}
+        </div>
+      ) : null}
 
       <section className="workspace-grid">
         <div className="asset-panel score-panel">
@@ -393,6 +407,8 @@ function ContextView({
   asset: AssetScore;
   snapshot: DashboardSnapshot;
 }) {
+  const macro = snapshot.macroContext;
+
   return (
     <>
       <div className="asset-panel">
@@ -451,6 +467,52 @@ function ContextView({
             <div className="quiet-state">Set SOSOVALUE_API_KEY for live news context.</div>
           )}
         </div>
+      </div>
+
+      <div className="asset-panel macro-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">SoSoValue macro</span>
+            <h2>Event calendar</h2>
+          </div>
+          <span className={`source-dot ${macro?.source ?? "neutral"}`} />
+        </div>
+        {macro?.nextEvents.length ? (
+          <div className="macro-calendar">
+            {macro.nextEvents.slice(0, 4).map((day) => (
+              <div className="macro-day" key={day.date}>
+                <strong>{formatDateShort(day.date)}</strong>
+                <div>
+                  {day.events.slice(0, 3).map((event) => (
+                    <span key={`${day.date}-${event}`}>{event}</span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="quiet-state">
+            {macro?.detail ?? "Set SOSOVALUE_API_KEY for live macro context."}
+          </div>
+        )}
+
+        {macro?.history.length ? (
+          <div className="macro-history">
+            {macro.history.slice(0, 4).map((point) => (
+              <div key={`${point.event}-${point.date}`}>
+                <span>{point.event}</span>
+                <strong>{formatMacroSurprise(point.surprise)}</strong>
+                <small>
+                  {formatDateShort(point.date)} · actual {formatMacroValue(point.actual)} ·
+                  forecast {formatMacroValue(point.forecast)}
+                </small>
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {macro?.nextEvents.length || macro?.history.length ? (
+          <p className="panel-note">{macro.detail}</p>
+        ) : null}
       </div>
 
       <div className="asset-panel wide-panel">
@@ -548,6 +610,41 @@ function formatDuration(ms: number) {
   }
 
   return `${Math.round(ms / 1_000)}s`;
+}
+
+function formatMacroMetric(macro: MacroContext | undefined) {
+  const next = macro?.nextEvents[0];
+
+  if (!macro) {
+    return "neutral";
+  }
+
+  if (!next) {
+    return macro.source;
+  }
+
+  return `${formatDateShort(next.date)} ${next.events[0] ?? macro.source}`;
+}
+
+function formatDateShort(value: string) {
+  return new Intl.DateTimeFormat("en", {
+    month: "short",
+    day: "numeric"
+  }).format(new Date(`${value}T00:00:00Z`));
+}
+
+function formatMacroValue(value: number | undefined) {
+  return value === undefined
+    ? "n/a"
+    : value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
+
+function formatMacroSurprise(value: number | undefined) {
+  if (value === undefined) {
+    return "No forecast";
+  }
+
+  return `${value > 0 ? "+" : ""}${formatMacroValue(value)}`;
 }
 
 function formatUsd(value: number) {

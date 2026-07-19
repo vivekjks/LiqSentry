@@ -1,11 +1,28 @@
-import { SOSOVALUE_BASE_URL, SOSOVALUE_INDEX_TICKERS } from "@/lib/config";
-import { fetchJson, toQuery } from "@/lib/http";
-import type { IndexContext, NewsItem, SodexTicker } from "@/lib/types";
+import {
+  SOSOVALUE_BASE_URL,
+  SOSOVALUE_INDEX_TICKERS,
+  SOSOVALUE_MACRO_HISTORY_EVENTS,
+  SOSOVALUE_MACRO_HISTORY_LIMIT,
+  SOSOVALUE_MACRO_LOOKAHEAD_DAYS,
+  SOSOVALUE_MAX_REQUESTS_PER_MINUTE,
+  SOSOVALUE_NEWS_LANGUAGE,
+  SOSOVALUE_RATE_LIMIT_COOLDOWN_MS
+} from "@/lib/config";
+import { UpstreamError, fetchJson, toQuery } from "@/lib/http";
+import type {
+  IndexContext,
+  MacroContext,
+  MacroEventDay,
+  MacroHistoryPoint,
+  NewsItem,
+  SodexTicker
+} from "@/lib/types";
 
 type SosoEnvelope<T> = {
   code: number;
   message: string;
   data: T;
+  details?: unknown;
 };
 
 type CurrencyListItem = {
@@ -50,6 +67,18 @@ type IndexConstituent = {
   weight?: number | string;
 };
 
+type MacroEventResponse = Array<{
+  date?: string;
+  events?: string[];
+}>;
+
+type MacroHistoryResponse = Array<{
+  date?: string;
+  actual?: number | string;
+  forecast?: number | string;
+  previous?: number | string;
+}>;
+
 type Cached<T> = {
   expiresAt: number;
   value: T;
@@ -70,6 +99,9 @@ export type SosoSignals = {
 
 const cache = new Map<string, Cached<unknown>>();
 const pending = new Map<string, Promise<unknown>>();
+let rateLimitedUntil = 0;
+let requestQueue = Promise.resolve();
+const requestTimestamps: number[] = [];
 const KNOWN_CURRENCY_IDS: Record<string, string> = {
   BTC: "1673723677362319866",
   ETH: "1673723677362319867",
@@ -122,24 +154,148 @@ async function cached<T>(key: string, ttlMs: number, loader: () => Promise<T>) {
 }
 
 async function fetchSoso<T>(path: string) {
-  const apiKey = getApiKey();
+  return queueSosoRequest(async () => {
+    const apiKey = getApiKey();
 
-  if (!apiKey) {
-    throw new Error("SOSOVALUE_API_KEY is not configured");
-  }
+    if (!apiKey) {
+      throw new Error("SOSOVALUE_API_KEY is not configured");
+    }
 
-  const response = await fetchJson<SosoEnvelope<T>>(`${SOSOVALUE_BASE_URL}${path}`, {
-    upstream: "SoSoValue",
-    headers: {
-      "x-soso-api-key": apiKey
+    assertSosoRateLimitOpen();
+    reserveSosoRequestSlot();
+
+    try {
+      const response = await fetchJson<SosoEnvelope<T>>(`${SOSOVALUE_BASE_URL}${path}`, {
+        upstream: "SoSoValue",
+        headers: {
+          "x-soso-api-key": apiKey
+        }
+      });
+
+      if (response.code !== 0) {
+        const error = toSosoEnvelopeError(response);
+        rememberSosoRateLimit(error);
+        throw error;
+      }
+
+      return response.data;
+    } catch (error) {
+      rememberSosoRateLimit(error);
+      throw error;
     }
   });
+}
 
-  if (response.code !== 0) {
-    throw new Error(response.message ?? `SoSoValue returned code ${response.code}`);
+function queueSosoRequest<T>(loader: () => Promise<T>) {
+  const request = requestQueue.then(loader, loader);
+  requestQueue = request.then(
+    () => undefined,
+    () => undefined
+  );
+
+  return request;
+}
+
+function assertSosoRateLimitOpen() {
+  const retryAfterMs = rateLimitedUntil - Date.now();
+
+  if (retryAfterMs <= 0) {
+    return;
   }
 
-  return response.data;
+  throw new UpstreamError(
+    `SoSoValue rate limit cooldown is active for ${Math.ceil(retryAfterMs / 1000)}s`,
+    429,
+    "SoSoValue",
+    Math.ceil(retryAfterMs / 1000)
+  );
+}
+
+function reserveSosoRequestSlot() {
+  const now = Date.now();
+
+  while (requestTimestamps.length && requestTimestamps[0] <= now - 60_000) {
+    requestTimestamps.shift();
+  }
+
+  if (requestTimestamps.length < SOSOVALUE_MAX_REQUESTS_PER_MINUTE) {
+    requestTimestamps.push(now);
+    return;
+  }
+
+  rateLimitedUntil = Math.max(rateLimitedUntil, requestTimestamps[0] + 60_000);
+  assertSosoRateLimitOpen();
+}
+
+function toSosoEnvelopeError<T>(response: SosoEnvelope<T>) {
+  const details =
+    typeof response.details === "string"
+      ? response.details
+      : response.details
+        ? ` ${JSON.stringify(response.details)}`
+        : "";
+  const retryAfterSeconds = getDetailsRetryAfterSeconds(response.details);
+
+  return new UpstreamError(
+    response.message
+      ? `SoSoValue returned code ${response.code}: ${response.message}${details}`
+      : `SoSoValue returned code ${response.code}${details}`,
+    isSosoRateLimitCode(response.code) ? 429 : undefined,
+    "SoSoValue",
+    retryAfterSeconds
+  );
+}
+
+function rememberSosoRateLimit(error: unknown) {
+  if (!isSosoRateLimitError(error)) {
+    return;
+  }
+
+  const retryAfterMs =
+    error instanceof UpstreamError && error.retryAfterSeconds !== undefined
+      ? Math.max(1_000, error.retryAfterSeconds * 1_000)
+      : SOSOVALUE_RATE_LIMIT_COOLDOWN_MS;
+  rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + retryAfterMs);
+}
+
+function isSosoRateLimitError(error: unknown) {
+  if (error instanceof UpstreamError && error.status === 429) {
+    return true;
+  }
+
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  return /rate limit|too many requests|402901|42901/i.test(error.message);
+}
+
+function isRejectedRateLimit(result: PromiseSettledResult<unknown>) {
+  return result.status === "rejected" && isSosoRateLimitError(result.reason);
+}
+
+function getRejectedErrorMessage(results: PromiseSettledResult<unknown>[]) {
+  const reason = results
+    .filter((result) => result.status === "rejected")
+    .map((result) => result.reason)
+    .find((value): value is Error => value instanceof Error);
+
+  return reason?.message;
+}
+
+function isSosoRateLimitCode(code: number) {
+  return code === 42901 || code === 402901;
+}
+
+function getDetailsRetryAfterSeconds(details: unknown) {
+  if (!details || typeof details !== "object") {
+    return undefined;
+  }
+
+  const value = (details as Record<string, unknown>).retry_after;
+  const parsed = Number(value);
+
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 async function getCurrencyId(symbol: string) {
@@ -178,7 +334,7 @@ async function getMarketSnapshot(symbol: string) {
 async function getNews(symbol: string) {
   const hotNews = await cached("soso:news:hot", 60_000, () =>
     fetchSoso<NewsSearchResponse>(
-      `/news/hot${toQuery({ page: 1, page_size: 50, language: "en" })}`
+      `/news/hot${toQuery({ page: 1, page_size: 50, language: SOSOVALUE_NEWS_LANGUAGE })}`
     )
   );
   const upperSymbol = symbol.toUpperCase();
@@ -197,46 +353,55 @@ async function getNews(symbol: string) {
 
 async function getIndexContext(symbol: string): Promise<IndexContext | undefined> {
   const aliases = SYMBOL_ALIASES[symbol.toUpperCase()] ?? [symbol.toLowerCase()];
+  let lastError: unknown;
 
   for (const ticker of SOSOVALUE_INDEX_TICKERS) {
-    const constituents = await cached(`soso:index:${ticker}:constituents`, 60_000, () =>
-      fetchSoso<IndexConstituent[]>(`/indices/${ticker}/constituents`)
-    );
-    const constituent = constituents.find((item) =>
-      aliases.includes(String(item.symbol ?? "").toLowerCase())
-    );
+    try {
+      const constituents = await cached(`soso:index:${ticker}:constituents`, 60_000, () =>
+        fetchSoso<IndexConstituent[]>(`/indices/${ticker}/constituents`)
+      );
+      const constituent = constituents.find((item) =>
+        aliases.includes(String(item.symbol ?? "").toLowerCase())
+      );
 
-    if (!constituent) {
-      continue;
+      if (!constituent) {
+        continue;
+      }
+
+      const snapshot = await cached(`soso:index:${ticker}:snapshot`, 30_000, () =>
+        fetchSoso<IndexSnapshot>(`/indices/${ticker}/market-snapshot`)
+      );
+      const changePct24h = asNumber(
+        snapshot.change_pct_24h,
+        snapshot["24h_change_pct"] ?? 0
+      );
+      const roi7d = asNumber(snapshot.roi_7d, snapshot["7day_roi"] ?? 0);
+      const roi1m = asNumber(snapshot.roi_1m, snapshot["1month_roi"] ?? 0);
+      const parsedWeight = Number(constituent.weight);
+      const weight = Number.isFinite(parsedWeight) ? parsedWeight : undefined;
+
+      return {
+        ticker,
+        label: formatIndexLabel(ticker),
+        price: asNumber(snapshot.price),
+        changePct24h,
+        roi7d,
+        roi1m,
+        constituentWeight: weight,
+        source: "live",
+        detail: `${formatIndexLabel(ticker)} context: ${formatPercent(
+          changePct24h
+        )} 24h, ${formatPercent(roi7d)} 7d${
+          weight !== undefined ? `, ${formatPercent(weight)} constituent weight` : ""
+        }`
+      };
+    } catch (error) {
+      lastError = error;
     }
+  }
 
-    const snapshot = await cached(`soso:index:${ticker}:snapshot`, 30_000, () =>
-      fetchSoso<IndexSnapshot>(`/indices/${ticker}/market-snapshot`)
-    );
-    const changePct24h = asNumber(
-      snapshot.change_pct_24h,
-      snapshot["24h_change_pct"] ?? 0
-    );
-    const roi7d = asNumber(snapshot.roi_7d, snapshot["7day_roi"] ?? 0);
-    const roi1m = asNumber(snapshot.roi_1m, snapshot["1month_roi"] ?? 0);
-    const parsedWeight = Number(constituent.weight);
-    const weight = Number.isFinite(parsedWeight) ? parsedWeight : undefined;
-
-    return {
-      ticker,
-      label: formatIndexLabel(ticker),
-      price: asNumber(snapshot.price),
-      changePct24h,
-      roi7d,
-      roi1m,
-      constituentWeight: weight,
-      source: "live",
-      detail: `${formatIndexLabel(ticker)} context: ${formatPercent(
-        changePct24h
-      )} 24h, ${formatPercent(roi7d)} 7d${
-        weight !== undefined ? `, ${formatPercent(weight)} constituent weight` : ""
-      }`
-    };
+  if (lastError) {
+    throw lastError;
   }
 
   return undefined;
@@ -345,6 +510,7 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
     const news = newsResult.status === "fulfilled" ? newsResult.value : undefined;
     const indexContext =
       indexResult.status === "fulfilled" ? indexResult.value : undefined;
+    const rateLimited = [snapshotResult, newsResult, indexResult].some(isRejectedRateLimit);
 
     const flow = scoreFlow(snapshot, ticker);
     const sentiment = news
@@ -352,20 +518,20 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
       : {
           score: 52,
           detail:
-            snapshot || indexContext
+            rateLimited
               ? "Neutral sentiment fallback; SoSoValue news was rate-limited"
               : "Neutral sentiment fallback after SoSoValue API error",
           news: []
         };
     const source = snapshot || news ? "live" : "error";
+    const sourceError = getRejectedErrorMessage([snapshotResult, newsResult]);
+    const indexError = getRejectedErrorMessage([indexResult]);
     const error =
       source === "error"
-        ? [
-            snapshotResult.status === "rejected" ? snapshotResult.reason : undefined,
-            newsResult.status === "rejected" ? newsResult.reason : undefined
-          ].find((reason): reason is Error => reason instanceof Error)?.message ??
-          "SoSoValue calls failed"
-        : undefined;
+        ? sourceError ?? "SoSoValue calls failed"
+        : indexError
+          ? `SSI context: ${indexError}`
+          : undefined;
 
     return {
       source,
@@ -377,7 +543,11 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
             : "neutral",
       flowScore: flow.score,
       flowDetail:
-        source === "live" ? flow.detail : `${flow.detail}; SoSoValue fallback after API error`,
+        source === "live"
+          ? flow.detail
+          : rateLimited
+            ? `${flow.detail}; SoSoValue rate-limit fallback is active`
+            : `${flow.detail}; SoSoValue fallback after API error`,
       netFlowUsd: flow.netFlowUsd,
       sentimentScore: sentiment.score,
       sentimentDetail: sentiment.detail,
@@ -393,14 +563,204 @@ export async function getSosoSignals(symbol: string, ticker?: SodexTicker) {
       source: "error",
       ssiSource: "error",
       flowScore: fallback.score,
-      flowDetail: `${fallback.detail}; SoSoValue fallback after API error`,
+      flowDetail: `${fallback.detail}; ${
+        isSosoRateLimitError(error)
+          ? "SoSoValue rate-limit fallback is active"
+          : "SoSoValue fallback after API error"
+      }`,
       netFlowUsd: fallback.netFlowUsd,
       sentimentScore: 50,
-      sentimentDetail: "Neutral sentiment fallback after SoSoValue API error",
+      sentimentDetail: isSosoRateLimitError(error)
+        ? "Neutral sentiment fallback; SoSoValue rate limit is cooling down"
+        : "Neutral sentiment fallback after SoSoValue API error",
       news: [],
       error: message
     } satisfies SosoSignals;
   }
+}
+
+export async function getMacroContext(): Promise<MacroContext> {
+  const asOf = new Date().toISOString();
+
+  if (!getApiKey()) {
+    return {
+      source: "neutral",
+      asOf,
+      lookaheadDays: SOSOVALUE_MACRO_LOOKAHEAD_DAYS,
+      nextEvents: [],
+      history: [],
+      detail: "Set SOSOVALUE_API_KEY for live SoSoValue macro calendar context."
+    };
+  }
+
+  try {
+    const days = await cached("soso:macro:events", 60_000, () =>
+      fetchSoso<MacroEventResponse>("/macro/events")
+    );
+    const nextEvents = selectMacroEventDays(days, SOSOVALUE_MACRO_LOOKAHEAD_DAYS);
+    const eventNames = uniqueEventNames(nextEvents).slice(0, SOSOVALUE_MACRO_HISTORY_EVENTS);
+    const histories = await Promise.allSettled(
+      eventNames.map((event) => getMacroHistory(event))
+    );
+    const history = histories.flatMap((result) =>
+      result.status === "fulfilled" ? result.value : []
+    );
+    const source = nextEvents.length || history.length ? "live" : "neutral";
+
+    return {
+      source,
+      asOf,
+      lookaheadDays: SOSOVALUE_MACRO_LOOKAHEAD_DAYS,
+      nextEvents,
+      history,
+      detail: buildMacroDetail(nextEvents, history)
+    };
+  } catch (error) {
+    return {
+      source: "error",
+      asOf,
+      lookaheadDays: SOSOVALUE_MACRO_LOOKAHEAD_DAYS,
+      nextEvents: [],
+      history: [],
+      detail: isSosoRateLimitError(error)
+        ? "Macro calendar paused while SoSoValue rate limit cools down."
+        : "Macro calendar unavailable after SoSoValue API error.",
+      error: error instanceof Error ? error.message : "Unknown SoSoValue macro error"
+    };
+  }
+}
+
+async function getMacroHistory(event: string): Promise<MacroHistoryPoint[]> {
+  const rows = await cached(`soso:macro:history:${event.toLowerCase()}`, 60_000, () =>
+    fetchSoso<MacroHistoryResponse>(
+      `/macro/events/${encodeURIComponent(event)}/history${toQuery({
+        limit: SOSOVALUE_MACRO_HISTORY_LIMIT
+      })}`
+    )
+  );
+
+  return rows
+    .map((row) => toMacroHistoryPoint(event, row))
+    .filter((row): row is MacroHistoryPoint => Boolean(row))
+    .sort((left, right) => parseDayTimestamp(right.date) - parseDayTimestamp(left.date));
+}
+
+function selectMacroEventDays(days: MacroEventResponse, lookaheadDays: number): MacroEventDay[] {
+  const today = startOfUtcDay(Date.now());
+  const through = today + lookaheadDays * 24 * 60 * 60_000;
+
+  return days
+    .map(toMacroEventDay)
+    .filter((day): day is MacroEventDay => Boolean(day))
+    .filter((day) => {
+      const timestamp = parseDayTimestamp(day.date);
+      return timestamp >= today && timestamp <= through;
+    })
+    .sort((left, right) => parseDayTimestamp(left.date) - parseDayTimestamp(right.date))
+    .slice(0, 6);
+}
+
+function toMacroEventDay(day: MacroEventResponse[number]) {
+  const timestamp = parseDayTimestamp(day.date);
+  const events = Array.isArray(day.events)
+    ? Array.from(new Set(day.events.map((event) => event.trim()).filter(Boolean)))
+    : [];
+
+  if (!Number.isFinite(timestamp) || !events.length) {
+    return undefined;
+  }
+
+  return {
+    date: formatDay(timestamp),
+    events
+  } satisfies MacroEventDay;
+}
+
+function uniqueEventNames(days: MacroEventDay[]) {
+  return Array.from(new Set(days.flatMap((day) => day.events)));
+}
+
+function toMacroHistoryPoint(
+  event: string,
+  row: MacroHistoryResponse[number]
+): MacroHistoryPoint | undefined {
+  const timestamp = parseDayTimestamp(row.date);
+
+  if (!Number.isFinite(timestamp)) {
+    return undefined;
+  }
+
+  const actual = optionalNumber(row.actual);
+  const forecast = optionalNumber(row.forecast);
+  const previous = optionalNumber(row.previous);
+  const surprise =
+    actual !== undefined && forecast !== undefined
+      ? Number((actual - forecast).toFixed(4))
+      : undefined;
+
+  return {
+    event,
+    date: formatDay(timestamp),
+    actual,
+    forecast,
+    previous,
+    surprise,
+    direction:
+      surprise === undefined
+        ? "unknown"
+        : Math.abs(surprise) < 0.0001
+          ? "inline"
+          : surprise > 0
+            ? "above"
+            : "below"
+  };
+}
+
+function buildMacroDetail(nextEvents: MacroEventDay[], history: MacroHistoryPoint[]) {
+  if (!nextEvents.length && !history.length) {
+    return `No SoSoValue macro events found in the next ${SOSOVALUE_MACRO_LOOKAHEAD_DAYS} days.`;
+  }
+
+  const next = nextEvents[0];
+  const tracked = Array.from(new Set(history.map((item) => item.event))).slice(0, 3);
+
+  return [
+    next
+      ? `${next.events.length} event${next.events.length === 1 ? "" : "s"} on ${next.date}`
+      : undefined,
+    tracked.length ? `history tracked for ${tracked.join(", ")}` : undefined
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+function optionalNumber(value: unknown) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseDayTimestamp(value: string | undefined) {
+  if (!value) {
+    return Number.NaN;
+  }
+
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+
+  if (match) {
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? startOfUtcDay(parsed) : Number.NaN;
+}
+
+function startOfUtcDay(timestamp: number) {
+  const date = new Date(timestamp);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+}
+
+function formatDay(timestamp: number) {
+  return new Date(timestamp).toISOString().slice(0, 10);
 }
 
 function countMatches(text: string, word: string) {

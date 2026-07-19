@@ -338,7 +338,7 @@ h1 {
 .summary-band {
   display: grid;
   gap: 0;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   padding-block: var(--space-lg) var(--space-sm);
 }
 
@@ -745,6 +745,61 @@ h1 {
   line-height: 1.5;
 }
 
+.macro-calendar,
+.macro-history {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.macro-day,
+.macro-history div {
+  border-bottom: var(--rule);
+  display: grid;
+  gap: var(--space-xs);
+  padding-bottom: var(--space-sm);
+}
+
+.macro-day strong,
+.macro-history strong {
+  font-size: var(--text-lg);
+}
+
+.macro-day div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.macro-day span {
+  background: var(--color-paper-soft);
+  border: var(--rule);
+  border-radius: 999px;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  font-weight: 750;
+  padding: 5px 8px;
+}
+
+.macro-history {
+  margin-top: var(--space-md);
+}
+
+.macro-history span {
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  font-weight: 850;
+}
+
+.macro-history small {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.macro-panel .panel-note {
+  margin-top: var(--space-md);
+}
+
 .alert-list,
 .news-list {
   display: grid;
@@ -838,6 +893,14 @@ h1 {
   border: 1px solid var(--color-alert-line);
   color: var(--color-red-deep);
   margin-block: var(--space-sm);
+}
+
+.global-error p {
+  margin: 0;
+}
+
+.global-error p + p {
+  margin-top: 4px;
 }
 
 .spin {

@@ -65,6 +65,31 @@ export type IndexContext = {
   detail: string;
 };
 
+export type MacroEventDay = {
+  date: string;
+  events: string[];
+};
+
+export type MacroHistoryPoint = {
+  event: string;
+  date: string;
+  actual?: number;
+  forecast?: number;
+  previous?: number;
+  surprise?: number;
+  direction: "above" | "below" | "inline" | "unknown";
+};
+
+export type MacroContext = {
+  source: Exclude<SourceState, "disabled">;
+  asOf: string;
+  lookaheadDays: number;
+  nextEvents: MacroEventDay[];
+  history: MacroHistoryPoint[];
+  detail: string;
+  error?: string;
+};
+
 export type AssetScore = {
   symbol: string;
   name: string;
@@ -169,6 +194,7 @@ export type DashboardSnapshot = {
   refreshSource: "api" | "worker" | "cli";
   model: ScoreModel;
   storage: StorageState;
+  macroContext?: MacroContext;
   assets: AssetScore[];
   alerts: AlertItem[];
   errors?: string[];

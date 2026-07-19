@@ -16,6 +16,16 @@ async function main() {
         environment: snapshot.environment,
         storage: snapshot.storage,
         model: snapshot.model,
+        errors: snapshot.errors,
+        macroContext: snapshot.macroContext
+          ? {
+              source: snapshot.macroContext.source,
+              lookaheadDays: snapshot.macroContext.lookaheadDays,
+              nextEvents: snapshot.macroContext.nextEvents.length,
+              historyPoints: snapshot.macroContext.history.length,
+              detail: snapshot.macroContext.detail
+            }
+          : undefined,
         assets: snapshot.assets.map((asset) => ({
           symbol: asset.symbol,
           score: asset.score,
@@ -26,7 +36,8 @@ async function main() {
           execution: asset.execution,
           indexContext: asset.indexContext,
           blockHeight: asset.blockHeight,
-          sources: asset.source
+          sources: asset.source,
+          error: asset.error
         }))
       },
       null,

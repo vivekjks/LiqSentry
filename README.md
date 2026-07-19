@@ -2,7 +2,7 @@
 
 Production-ready liquidity health monitor for on-chain assets, powered by SoDEX, SoSoValue, and SoSoValue Indexes.
 
-LiqSentry watches SoDEX orderbook liquidity for BTC, ETH, and SOL, enriches it with SoSoValue market flow, news context, and SSI index-basket context, then turns everything into one Liquidity Gap Score from 0 to 100 every polling cycle.
+LiqSentry watches the configured SoDEX orderbook watchlist, enriches it with SoSoValue market flow, localized news context, SSI index-basket context, and macro calendar context, then turns everything into one Liquidity Gap Score from 0 to 100 every polling cycle.
 
 The goal is to warn traders before liquidity gets thin enough to make an exit expensive, delayed, or impossible.
 
@@ -14,14 +14,15 @@ LiqSentry gives each watched asset a live liquidity health state:
 - `Watch`: score is 20 to 39
 - `Alert`: score is below 20
 
-The Wave 2 dashboard includes:
+The Wave 3 dashboard includes:
 
-- Live score cards for BTC, ETH, and SOL
+- Live score cards for the active `LIQSENTRY_WATCHLIST`
 - SoDEX orderbook depth display
 - Bid and ask liquidity inside the near-mid safety band
 - Spread health in basis points
 - SoSoValue flow and news-sentiment signals
 - SoSoValue Indexes / SSI basket context
+- SoSoValue macro event calendar and history context
 - Published score weights and thresholds
 - Execution-quality validation using a configurable slippage test size
 - Real score history from memory or PostgreSQL
@@ -36,9 +37,9 @@ SoDEX gives traders an on-chain orderbook trading experience, but traders still 
 
 LiqSentry turns raw orderbook and market-intelligence data into a simple risk number that is easy to understand during a trade.
 
-## Current Wave 2 Build
+## Current Wave 3 Build
 
-Wave 2 turns the proof of concept into a production-oriented liquidity analytics service.
+Wave 3 is the final production-ready pass: no static fixtures, configurable watchlists, live SoSoValue docs-aligned reads, macro context, durable storage fallbacks, and verified build/test/audit commands.
 
 Built in this repo:
 
@@ -46,8 +47,11 @@ Built in this repo:
 - Live SoDEX Spot REST reads from the testnet gateway
 - Live SoSoValue OpenAPI reads using the required `x-soso-api-key` header
 - Live SoSoValue Index module reads for SSI market and constituent context
+- Live SoSoValue Macro module reads for event-calendar and event-history context
+- Configurable SoSoValue news language through `SOSOVALUE_NEWS_LANGUAGE` (`zh` supports Simplified Chinese feeds)
+- Configurable active asset watchlist through `LIQSENTRY_WATCHLIST`
 - Liquidity Gap Score engine
-- Score-model metadata with weights, thresholds, and validation settings
+- Score-model metadata with Wave 3 versioning, weights, thresholds, and validation settings
 - Execution slippage/fill-quality validation against the live orderbook
 - Dashboard UI with focused Overview, Execution, and Context pages
 - Optional Redis latest-score cache
@@ -71,11 +75,11 @@ Built in this repo:
 - Reference Python formula:
   - `scripts/score_formula.py`
 
-SoDEX orderbook responses include block metadata such as `blockHeight`, `blockTime`, bid levels, and ask levels. The Wave 2 app reads those live gateway responses, so the demo is using real SoDEX orderbook data rather than static fixtures.
+SoDEX orderbook responses include block metadata such as `blockHeight`, `blockTime`, bid levels, and ask levels. The Wave 3 app reads those live gateway responses and live SoSoValue OpenAPI modules, so the demo is using real upstream data rather than static fixtures.
 
-## Final Wave 2 Verification
+## Final Wave 3 Verification
 
-Latest local verification was completed on June 7, 2026.
+Latest local verification was completed on July 19, 2026.
 
 Production deployment:
 
@@ -86,14 +90,15 @@ https://liqsentry.vercel.app
 Passing checks:
 
 - `GET /api/health` returns `ok: true`
-- `GET /api/scores` returns all three watched assets
-- `GET /api/score/BTC` returns the single-asset score payload
+- `GET /api/health` returns the active `watchedAssets`
+- `GET /api/scores` returns all active watched assets and `model.version: wave3.0`
+- `GET /api/scores` includes live `macroContext` from SoSoValue Macro events/history
+- `GET /api/score/BTC` returns the single-asset score payload plus `macroContext`
 - `GET /api/alerts` returns the alert-history payload
-- `GET /api/cron/poll` rejects unauthenticated requests and refreshes scores with a valid bearer token
+- `GET /api/cron/poll` rejects unauthenticated requests with `401`
 - SoDEX source is `live` for BTC, ETH, and SOL
-- SoSoValue and SSI sources are `live` for BTC, ETH, and SOL with the configured Wave 2 API key, with neutral/error fallback when the upstream API is rate-limited or unavailable
-- Recent persisted SoSoValue/SSI context is reused as `fallback` during transient upstream errors, controlled by `SOSO_STALE_FALLBACK_MS`
-- Vercel production is connected to a Supabase Postgres resource through `POSTGRES_URL`; the worker has verified `cache`, `history`, and `alerts` all writing through Postgres
+- SoSoValue, SSI, and macro sources use live upstream reads with neutral/error/fallback states when SoSoValue is rate-limited or unavailable
+- Recent persisted SoSoValue/SSI/macro context is reused as `fallback` during transient upstream errors, controlled by `SOSO_STALE_FALLBACK_MS`
 - `npm run score:once` reads the saved `.env` file correctly
 - `npm run poll:once` runs one production worker tick
 - `npm run validate:score` passes deterministic score-model checks
@@ -101,8 +106,8 @@ Passing checks:
 - `npm run build` passes
 - `npm audit --audit-level=moderate` reports 0 vulnerabilities
 - Production server smoke test passes on `http://127.0.0.1:3100`
-- Rendered QA passes for `/`, `/execution`, and `/context` on desktop and `/execution` on mobile with no console errors, no framework overlay, and no horizontal overflow
-- Vercel production deployment builds successfully and serves `/`, `/execution`, `/context`, `/api/health`, `/api/scores`, `/api/score/BTC`, and `/api/cron/poll`
+- Rendered QA passes for `/`, `/execution`, and `/context` on desktop with no console errors or warnings
+- Rendered QA passes for `/context` on mobile with no console errors, no warnings, and no horizontal overflow
 
 Recent live score example:
 
@@ -116,7 +121,7 @@ Live values can change every refresh because they come from the SoDEX testnet or
 
 ## Demo Flow
 
-Use this flow for the Wave 2 demo:
+Use this flow for the Wave 3 demo:
 
 1. Start the app.
 
@@ -141,6 +146,7 @@ http://127.0.0.1:3100
    - durable alert log
    - SSI basket context
    - SoSoValue news context
+   - SoSoValue macro calendar context
 5. Open the API endpoint.
 
 ```text
@@ -167,20 +173,21 @@ npm run poll:once
 
 ## Data Flow
 
-1. The app requests SoDEX orderbook and recent trade data for:
+1. The app resolves the active `LIQSENTRY_WATCHLIST` and requests SoDEX orderbook and recent trade data for:
    - `vBTC_vUSDC`
    - `vETH_vUSDC`
    - `vSOL_vUSDC`
-2. It requests SoSoValue market snapshots for BTC, ETH, and SOL.
-3. It requests SoSoValue hot news once per refresh window and filters that context locally.
+2. It requests SoSoValue market snapshots for the active symbols.
+3. It requests SoSoValue hot news once per refresh window using `SOSOVALUE_NEWS_LANGUAGE` and filters that context locally.
 4. It requests SoSoValue Index constituent and market-snapshot context for configured SSI tickers such as `ssimag7` and `ssilayer1`.
-5. It calculates the Liquidity Gap Score and a configurable execution slippage/fill test.
-6. If SoSoValue or SSI has a transient error, it reuses recent persisted market context inside `SOSO_STALE_FALLBACK_MS` and labels that source as `fallback`.
-7. It writes the latest snapshot to Redis when `REDIS_URL`, Vercel `KV_URL`, or `UPSTASH_REDIS_URL` is configured, otherwise PostgreSQL when `DATABASE_URL` or Vercel-style `POSTGRES_URL` is configured, otherwise memory.
-8. It writes score and alert history to PostgreSQL when `DATABASE_URL` or Vercel-style `POSTGRES_URL` is configured, otherwise memory.
-9. The background worker can send Telegram alerts when `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are configured.
-10. Vercel Cron can call `/api/cron/poll` with `CRON_SECRET` to run the same refresh path on serverless deployments.
-11. It returns the result to the dashboard, `/api/scores`, `/api/score/{asset}`, and `/api/alerts`.
+5. It requests SoSoValue Macro events and recent history for event names returned by the macro calendar.
+6. It calculates the Liquidity Gap Score and a configurable execution slippage/fill test.
+7. If SoSoValue market, SSI, or macro context has a transient error, it reuses recent persisted context inside `SOSO_STALE_FALLBACK_MS` and labels that source as `fallback`.
+8. It writes the latest snapshot to Redis when `REDIS_URL`, Vercel `KV_URL`, or `UPSTASH_REDIS_URL` is configured, otherwise PostgreSQL when `DATABASE_URL` or Vercel-style `POSTGRES_URL` is configured, otherwise memory.
+9. It writes score and alert history to PostgreSQL when `DATABASE_URL` or Vercel-style `POSTGRES_URL` is configured, otherwise memory.
+10. The background worker can send Telegram alerts when `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are configured.
+11. Vercel Cron can call `/api/cron/poll` with `CRON_SECRET` to run the same refresh path on serverless deployments.
+12. It returns the result to the dashboard, `/api/scores`, `/api/score/{asset}`, and `/api/alerts`.
 
 ## Score Formula
 
@@ -207,7 +214,7 @@ Published thresholds:
 | Watch | 20-39 | Liquidity is usable but fragile; confirm spread and depth before sizing. |
 | Safe | 40-100 | Orderbook and market context are healthy enough for normal monitoring. |
 
-Wave 2 validation:
+Wave 3 validation:
 
 - The app estimates buy and sell slippage for `EXECUTION_TEST_NOTIONAL_USD`.
 - Default test size is `$100,000`.
@@ -224,6 +231,7 @@ Wave 2 validation:
 - SoDEX Spot REST API
 - SoSoValue OpenAPI
 - SoSoValue Indexes / SSI context
+- SoSoValue Macro events and history context
 - Redis-compatible cache through `ioredis`
 - PostgreSQL through `pg`
 - Telegram Bot API alerts
@@ -242,7 +250,7 @@ src/app/api/cron/poll/route.ts   Vercel Cron polling endpoint
 src/components/                  Dashboard UI components
 src/lib/api-guard.ts             Public API refresh guardrails
 src/lib/sodex.ts                 SoDEX REST client
-src/lib/sosovalue.ts             SoSoValue OpenAPI client
+src/lib/sosovalue.ts             SoSoValue OpenAPI, Index, Feed, and Macro client
 src/lib/score.ts                 Liquidity Gap Score service
 src/lib/model.ts                 Published score weights and thresholds
 src/lib/execution.ts             Slippage and fill-quality validation
@@ -257,14 +265,21 @@ scripts/score_formula.py         Reference Python formula
 
 ## Environment
 
-The local `.env` file is already set for the Wave 2 demo.
+The local `.env` file is already set for the Wave 3 demo.
 
 Required values:
 
 ```bash
 SOSOVALUE_API_KEY=your_key_here
 SOSOVALUE_BASE_URL=https://openapi.sosovalue.com/openapi/v1
+SOSOVALUE_NEWS_LANGUAGE=en
 SOSOVALUE_INDEX_TICKERS=ssimag7,ssilayer1
+SOSOVALUE_MACRO_LOOKAHEAD_DAYS=14
+SOSOVALUE_MACRO_HISTORY_LIMIT=6
+SOSOVALUE_MACRO_HISTORY_EVENTS=3
+SOSOVALUE_RATE_LIMIT_COOLDOWN_MS=60000
+SOSOVALUE_MAX_REQUESTS_PER_MINUTE=18
+LIQSENTRY_WATCHLIST=BTC,ETH,SOL
 SODEX_ENV=testnet
 POLL_INTERVAL_MS=30000
 REQUEST_TIMEOUT_MS=8000
@@ -281,6 +296,8 @@ FORCE_REFRESH_MAX_PER_MINUTE=4
 ```
 
 `.env` is ignored by git so the real API key is not committed.
+
+Set `SOSOVALUE_NEWS_LANGUAGE=zh` for Simplified Chinese SoSoValue feed text. Other supported values from the current SoSoValue docs are `en`, `tc`, `ja`, `vi`, `es`, `pt`, `ru`, `tr`, and `fr`.
 
 Optional production values:
 
@@ -356,6 +373,8 @@ Current scores:
 curl http://127.0.0.1:3100/api/scores
 ```
 
+The score snapshot includes `macroContext` with SoSoValue macro `source`, upcoming `nextEvents`, recent `history`, and fallback/error detail.
+
 Filter assets:
 
 ```bash
@@ -379,6 +398,8 @@ Single-asset score:
 curl http://127.0.0.1:3100/api/score/BTC
 ```
 
+The single-asset endpoint returns the selected asset plus the same `model`, `storage`, and `macroContext` metadata as the full snapshot.
+
 Alert history:
 
 ```bash
@@ -399,7 +420,7 @@ Example shape:
   "environment": "testnet",
   "sosoEnabled": true,
   "model": {
-    "version": "wave2.0",
+    "version": "wave3.0",
     "weights": {
       "depth": 0.35,
       "spread": 0.25,
@@ -412,6 +433,26 @@ Example shape:
     "history": "postgres",
     "alerts": "postgres",
     "latestSnapshot": "hit"
+  },
+  "macroContext": {
+    "source": "live",
+    "lookaheadDays": 14,
+    "nextEvents": [
+      {
+        "date": "2026-07-24",
+        "events": ["CPI"]
+      }
+    ],
+    "history": [
+      {
+        "event": "CPI",
+        "date": "2026-06-24",
+        "actual": 3.1,
+        "forecast": 3,
+        "surprise": 0.1,
+        "direction": "above"
+      }
+    ]
   },
   "assets": [
     {
@@ -485,38 +526,48 @@ Judge feedback addressed:
 - Alerts are persisted and can be delivered to Telegram with cooldown protection.
 - The dashboard has stronger visual hierarchy and separates dense analytics into focused pages instead of putting every feature on one route.
 
-### Wave 3, Planned
+### Wave 3, Completed
 
 Goal: make LiqSentry production-grade infrastructure.
 
-Planned:
+Completed:
 
-- User watchlists
-- Per-user alert thresholds
-- AI-generated alert explanations
-- Historical score replay
-- SoDEX UI embed exploration
-- Final demo and documentation package
+- Deployment-configurable watchlists through `LIQSENTRY_WATCHLIST`
+- Configurable execution alert thresholds through `SLIPPAGE_WARN_BPS` and `SLIPPAGE_ALERT_BPS`
+- Live SoSoValue Macro event calendar and event-history context in the Context page and API payloads
+- Localized SoSoValue news reads through `SOSOVALUE_NEWS_LANGUAGE`, including `zh` for Simplified Chinese
+- Historical score replay through persisted score history and the real history line on the Overview page
+- Stronger upstream error handling for SoSoValue wrapper errors, HTTP failures, serialized request budgets, and 429 cooldown responses
+- Updated dev tooling (`tsx` and `esbuild`) with `npm audit --audit-level=moderate` returning 0 vulnerabilities
+- Final README, environment, API, and production notes updated against the current SoSoValue docs
 
 ## Production Notes
 
-LiqSentry is read-only. It does not place trades or sign transactions. It reads live SoDEX gateway data from the on-chain orderbook stack and live SoSoValue / SSI data for market context.
+LiqSentry is read-only. It does not place trades or sign transactions. It reads live SoDEX gateway data from the on-chain orderbook stack and live SoSoValue market, feed, index, and macro data for context.
 
 For production:
 
 - Store secrets in the deployment secret manager.
 - Run the Next.js app with `npm run start`.
 - Run the polling process with `npm run poll:worker`.
+- Keep `LIQSENTRY_WATCHLIST` aligned with the SoDEX markets you want active in that deployment.
+- Set `SOSOVALUE_NEWS_LANGUAGE=zh` when the deployment should read Simplified Chinese SoSoValue news text.
 - Keep the Supabase/Vercel `POSTGRES_URL` variables connected in production so score history and alert history remain durable across serverless instances.
 - On Vercel, configure `CRON_SECRET`; Vercel Cron invokes `/api/cron/poll` using a bearer `Authorization` header.
-- The linked Vercel Hobby account only supports daily cron. Use `npm run poll:worker`, an external scheduler, or a Vercel plan with higher-frequency cron for the Wave 2 30-second production polling cadence.
+- The linked Vercel Hobby account only supports daily cron. Use `npm run poll:worker`, an external scheduler, or a Vercel plan with higher-frequency cron for the Wave 3 30-second production polling cadence.
+- SoSoValue currently documents a per-key rate limit of 20 requests/minute and 100,000 requests/month; the app uses per-endpoint caches, serialized in-process requests, `SOSOVALUE_MAX_REQUESTS_PER_MINUTE`, `SOSOVALUE_RATE_LIMIT_COOLDOWN_MS`, and stale fallback to avoid hammering the upstream API.
 - Configure `DATABASE_URL` so latest snapshots, score history, and alert history survive restarts.
 - Configure `REDIS_URL` only when you want Redis to serve the latest cached score snapshot ahead of PostgreSQL.
 - Configure Telegram variables only for environments where alert delivery should be active.
 - Keep `SODEX_ENV=testnet` for demos unless the deployment is intentionally pointed at mainnet.
 
-Docs checked for Wave 2:
+Docs checked for Wave 3 on July 19, 2026:
 
 - SoDEX Spot REST API: orderbook, ticker, recent trades, endpoint URLs, and rate-limit behavior.
-- SoSoValue API MCP docs: authentication, currency market snapshots, hot news, and index market snapshot/constituent endpoints.
-- SoSoValue Indexes docs: SSI protocol and basket context.
+- SoSoValue Introduction: base URL `https://openapi.sosovalue.com/openapi/v1` and `x-soso-api-key` header.
+- SoSoValue Rate Limit: 20 requests/minute and 100,000 requests/month per API key.
+- SoSoValue Response Format and Error Responses: `code`, `message`, `data`, optional `details`, and HTTP 429 handling.
+- SoSoValue Currency Market Snapshot: `/currencies/{currency_id}/market-snapshot`.
+- SoSoValue Feeds: `/news/hot` with configurable `language` including `zh`.
+- SoSoValue Index: `/indices/{index_ticker}/constituents` and `/indices/{index_ticker}/market-snapshot`.
+- SoSoValue Macro: `/macro/events` and `/macro/events/{event}/history`.

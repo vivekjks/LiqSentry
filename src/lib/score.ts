@@ -1,5 +1,5 @@
 import { dispatchTelegramAlerts } from "@/lib/alerts";
-import { resolveAssets, type WatchedAsset } from "@/lib/assets";
+import { WATCHED_ASSET_SYMBOLS, resolveAssets, type WatchedAsset } from "@/lib/assets";
 import {
   EXECUTION_TEST_NOTIONAL_USD,
   POLL_INTERVAL_MS,
@@ -22,7 +22,7 @@ import {
   getStatus
 } from "@/lib/model";
 import { getOrderBook, getRecentTrades, getTicker } from "@/lib/sodex";
-import { getSosoSignals } from "@/lib/sosovalue";
+import { getMacroContext, getSosoSignals } from "@/lib/sosovalue";
 import {
   cacheSnapshot,
   getAlertHistory,
@@ -38,6 +38,7 @@ import type {
   AssetScore,
   DashboardSnapshot,
   DepthBar,
+  MacroContext,
   SignalScore,
   SodexOrderBook,
   SodexTicker,
@@ -86,13 +87,27 @@ export async function refreshDashboardSnapshot(options: SnapshotOptions = {}) {
   const now = new Date();
   const asOf = now.toISOString();
   const previousSnapshot = await readCachedSnapshot({ allowExpired: true });
-  const scoredAssets = await Promise.all(
-    resolveAssets().map((asset) => scoreAssetSafely(asset, now, previousSnapshot))
-  );
+  const [scoredAssets, macroResult] = await Promise.all([
+    Promise.all(resolveAssets().map((asset) => scoreAssetSafely(asset, now, previousSnapshot))),
+    getMacroContext()
+  ]);
   const assets = scoredAssets.map((result) => result.asset);
-  const errors = scoredAssets
-    .map((result) => result.error)
-    .filter((error): error is string => Boolean(error));
+  const macroContext = applyMacroContextFallback(
+    macroResult,
+    previousSnapshot?.macroContext,
+    now
+  );
+  const errors = Array.from(
+    new Set(
+      scoredAssets
+        .map((result) => result.error)
+        .concat(
+          assets.map((asset) => (asset.error ? `${asset.symbol}: ${asset.error}` : undefined))
+        )
+        .concat(macroContext.source === "error" ? `Macro: ${macroContext.error}` : undefined)
+        .filter((error): error is string => Boolean(error))
+    )
+  );
   const newAlerts = buildAlerts(assets, now);
   let snapshot: DashboardSnapshot = {
     asOf,
@@ -107,6 +122,7 @@ export async function refreshDashboardSnapshot(options: SnapshotOptions = {}) {
       slippageAlertBps: SLIPPAGE_ALERT_BPS
     }),
     storage: getStorageState("refresh", asOf),
+    macroContext,
     assets,
     alerts: newAlerts,
     errors: errors.length ? errors : undefined
@@ -221,7 +237,8 @@ async function scoreAsset(
     indexContext: soso.indexContext,
     orderbook: orderSignals.orderbook,
     history: [],
-    news: soso.news
+    news: soso.news,
+    error: soso.error
   };
 
   return applyMarketContextFallback(
@@ -313,6 +330,24 @@ function applyMarketContextFallback(current: AssetScore, previous?: AssetScore) 
     },
     indexContext,
     news
+  };
+}
+
+function applyMacroContextFallback(
+  current: MacroContext,
+  previous: MacroContext | undefined,
+  now: Date
+): MacroContext {
+  if (current.source !== "error" || !previous || !isRecentEnough(previous.asOf, now)) {
+    return current;
+  }
+
+  return {
+    ...previous,
+    source: "fallback",
+    asOf: now.toISOString(),
+    detail: `Stale macro context from the last successful refresh. Current upstream fetch failed. ${previous.detail}`,
+    error: current.error
   };
 }
 
@@ -595,11 +630,11 @@ function buildAlerts(assets: AssetScore[], now: Date): AlertItem[] {
 }
 
 function filterSnapshot(snapshot: DashboardSnapshot, symbols?: string[]) {
-  if (!symbols?.length) {
-    return snapshot;
-  }
-
-  const wanted = new Set(symbols.map((symbol) => symbol.trim().toUpperCase()));
+  const wanted = new Set(
+    symbols?.length
+      ? symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean)
+      : WATCHED_ASSET_SYMBOLS
+  );
   const assets = snapshot.assets.filter((asset) => wanted.has(asset.symbol));
 
   return {

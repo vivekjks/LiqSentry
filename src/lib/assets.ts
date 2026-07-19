@@ -1,3 +1,5 @@
+import { LIQSENTRY_WATCHLIST } from "@/lib/config";
+
 export type WatchedAsset = {
   symbol: string;
   name: string;
@@ -6,7 +8,7 @@ export type WatchedAsset = {
   accent: string;
 };
 
-export const WATCHED_ASSETS: WatchedAsset[] = [
+const SUPPORTED_ASSETS: WatchedAsset[] = [
   {
     symbol: "BTC",
     name: "Bitcoin",
@@ -29,6 +31,12 @@ export const WATCHED_ASSETS: WatchedAsset[] = [
     accent: "oklch(74% 0.18 158)"
   }
 ];
+
+const ACTIVE_ASSETS = SUPPORTED_ASSETS.filter((asset) =>
+  LIQSENTRY_WATCHLIST.includes(asset.symbol)
+);
+
+export const WATCHED_ASSETS = ACTIVE_ASSETS.length ? ACTIVE_ASSETS : SUPPORTED_ASSETS;
 
 export const WATCHED_ASSET_SYMBOLS = WATCHED_ASSETS.map((asset) => asset.symbol);
 

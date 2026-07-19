@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { WATCHED_ASSET_SYMBOLS } from "@/lib/assets";
 import { SODEX_ENV, SODEX_SPOT_REST_URL, hasSosoApiKey } from "@/lib/config";
 import { getStorageHealth } from "@/lib/storage";
 
@@ -15,6 +16,7 @@ export async function GET() {
       name: "LiqSentry",
       sodexEnvironment: SODEX_ENV,
       sodexEndpoint: SODEX_SPOT_REST_URL,
+      watchedAssets: WATCHED_ASSET_SYMBOLS,
       sosoConfigured: hasSosoApiKey(),
       storage,
       checkedAt: new Date().toISOString()

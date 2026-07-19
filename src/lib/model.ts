@@ -1,6 +1,6 @@
 import type { LiquidityStatus, ScoreModel } from "@/lib/types";
 
-export const SCORE_VERSION = "wave2.0";
+export const SCORE_VERSION = "wave3.0";
 export const DEPTH_BAND_BPS = 200;
 export const SPREAD_DANGER_BPS = 180;
 
